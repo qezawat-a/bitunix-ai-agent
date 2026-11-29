@@ -31,7 +31,7 @@ AUTO_NAMES = {"auto", "autosetmodelbykey", "auto_set_model_by_key", "auto-set-mo
 _SKIP = ("embed", "whisper", "tts", "audio", "speech", "transcri", "dall-e", "image", "moderation",
          "guard", "rerank", "orpheus", "safeguard", "ocr", "video")
 # errors that mean "this model can't serve us" (gone, not allowed, out of quota): try the next one
-_MODEL_ERRS = ("model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
+_MODEL_ERRS = ("timeout/network", "model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
                "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints")
 
 
@@ -54,7 +54,10 @@ class LLM:
             raise ValueError("LLM_BASE_URL is required for provider 'custom' (any OpenAI-compatible URL)")
         self.api_key = api_key
         self.base_url = base_url
-        self.timeout = 120.0
+        try:  # LLM_TIMEOUT_SEC; in auto mode a slow model is dropped sooner (default 60s) so the bot never hangs
+            self.timeout = float(os.getenv("LLM_TIMEOUT_SEC", "") or (60 if self.auto else 120))
+        except ValueError:
+            self.timeout = 60.0 if self.auto else 120.0
         self.client = _HttpAnthropic(self) if provider == "anthropic" else _HttpOpenAI(self)
 
     # One LLM request at a time across chats and scheduled tasks (LLM_MAX_CONCURRENCY, default 1),
@@ -84,8 +87,15 @@ class LLM:
             retries = min(retries, 1)  # auto mode: one short retry, then switch to another model
         for attempt in range(retries + 1):
             async with self._semaphore():
-                async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
-                    r = await c.post(url, headers=headers, json=body)
+                try:
+                    async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
+                        r = await c.post(url, headers=headers, json=body)
+                except (httpx.TimeoutException, httpx.NetworkError) as e:
+                    if attempt == retries or self.auto:
+                        raise RuntimeError(f"LLM timeout/network error after {self.timeout:.0f}s "
+                                           f"({type(e).__name__}) on model {body.get('model')}") from e
+                    log.warning("LLM %s, retry %d/%d", type(e).__name__, attempt + 1, retries)
+                    continue
             if r.status_code < 400:
                 return _parse_body(r.text)
             retryable = r.status_code == 429 or r.status_code >= 500

@@ -118,3 +118,20 @@ def test_probe_never_waits_on_5xx(monkeypatch):
     asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
     assert l.model == "good" and time.time() - t < 3
     assert calls.count("dead") == 1 and calls.count("auto") == 1
+
+
+def test_auto_switches_on_timeout(monkeypatch):
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "slow"}, {"id": "fast"}]})
+        import json
+        m = json.loads(req.content)["model"]
+        if m == "auto":
+            return httpx.Response(404, json={"error": {"code": "model_not_found"}})
+        if m == "slow" and json.loads(req.content).get("max_tokens") != 5:   # passes the probe, hangs on real work
+            raise httpx.ReadTimeout("slow")
+        return _ok(m)
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    r = asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "fast" and "fast" in r["content"]
