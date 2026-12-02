@@ -11,6 +11,8 @@ Knows the rules the docs spread across pages, so the agent does not have to:
 """
 from __future__ import annotations
 
+import os
+
 import asyncio
 import logging
 from decimal import Decimal
@@ -257,6 +259,19 @@ class TradingEngine:
             return {"ok": False, "stage": "preflight", "problems": problems, "mark_price": str(mark), "qty": fmt_decimal(q), "sizing": how,
                     "hint": "Adjust the listed values (or ask me to) and resend."}
         lev = leverage or int((await self.rest.get_leverage_margin_mode(symbol=symbol, marginCoin=self.s.margin_coin)).get("leverage") or rules.default_leverage)
+        sl_note = None
+        try:
+            sl_cap = float(os.getenv("RISK_MAX_SL_ROI", "0") or 0)
+        except ValueError:
+            sl_cap = 0.0
+        if sl is not None and sl_cap > 0 and lev and ref:
+            roi_at_sl = abs(ref - sl) / ref * 100 * lev
+            if roi_at_sl > D(str(sl_cap)):
+                dist = ref * D(str(sl_cap)) / 100 / lev
+                new_sl = rules.round_price(ref - dist if side == "LONG" else ref + dist)
+                sl_note = (f"stop-loss {sl} would lose {roi_at_sl:.0f}% of margin at {lev}x; moved to {new_sl} "
+                           f"(RISK_MAX_SL_ROI={sl_cap:g}%)")
+                sl = new_sl
         equity = None
         try:
             acct = await self.account()
@@ -292,7 +307,7 @@ class TradingEngine:
         return {"ok": True, "symbol": symbol, "direction": side, "qty": fmt_decimal(q), "sizing": how, "order_type": order_type,
                 "price": str(price) if price is not None else f"market (~{mark})", "leverage": lev, "take_profit": str(tp) if tp else None,
                 "stop_loss": str(sl) if sl else None, "chunks": [fmt_decimal(c) for c in chunks], "setup": setup, "result": results,
-                "warnings": verdict.warnings,
+                "warnings": verdict.warnings + ([sl_note] if sl_note else []),
                 "note": "Order accepted by the API; fills are confirmed on the order/position WebSocket channels."}
 
     # ------------------------------------------------------------------ close

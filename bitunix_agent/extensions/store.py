@@ -20,7 +20,7 @@ KNOWN = {
     "AUTO_GUARD_BE_ROI": "ROI % for breakeven (default 15)", "TRAIL_PRICE_TYPE": "LAST (default, real-time WS) or MARK: price the trailing stop follows", "TRAIL_POLL_SEC": "trailing check interval in seconds (default 1)", "GUARD_SL_STOP_TYPE": "LAST_PRICE (default) or MARK_PRICE: trigger of breakeven/trailing stops", "AUTO_GUARD_BE_OFFSET_ROI": "breakeven stop this ROI % above entry (default 5)", "AUTO_GUARD_TRAIL_ROI": "ROI % to start trailing (default 20)",
     "AUTO_GUARD_TRAIL_CALLBACK_ROI": "trailing callback in ROI % (default 10; price distance = this / leverage)", "AGENT_NAME": "agent name",
     "CONFIRM_TRADES": "always | never | above", "CONFIRM_ABOVE_NOTIONAL": "USDT threshold for 'above'",
-    "RISK_MAX_LEVERAGE": "max leverage", "RISK_MAX_POSITION_NOTIONAL": "0 = off", "RISK_MAX_RISK_PER_TRADE_PCT": "0 = off",
+    "RISK_MAX_LEVERAGE": "max leverage", "RISK_MAX_POSITION_NOTIONAL": "0 = off", "RISK_MAX_RISK_PER_TRADE_PCT": "0 = off", "RISK_MAX_SL_ROI": "max % of margin a stop-loss may lose at the position leverage; a wider SL is pulled in on open (0 = off)",
     "RISK_DAILY_LOSS_LIMIT": "0 = off", "RISK_REQUIRE_STOP_LOSS": "true/false", "RISK_SYMBOL_ALLOWLIST": "comma list",
     "TELEGRAM_BOT_TOKEN": "Telegram bot token", "TELEGRAM_ALLOWED_USER_IDS": "comma list of Telegram user ids",
     "TELEGRAM_PROXY": "proxy for Telegram", "TELEGRAM_API_URL": "Telegram API mirror",

@@ -170,3 +170,23 @@ def test_ws_dispatch_official_samples():
     assert ws.prices["BTCUSDT"]["mp"] == "10000"
     assert ws.book_snapshot("BTCUSDT")["bids"] == [("99", "2")]
     assert ws.tpsl["t"]["meaning"] == "TP/SL order became effective" and "p" in ws.positions
+
+
+@pytest.mark.asyncio
+async def test_wide_stop_loss_is_pulled_in_to_risk_max_sl_roi(monkeypatch):
+    # 2026-12-02 EVAA: ATR stop 3% away at 50x = -153% of margin. With RISK_MAX_SL_ROI=50 the SL moves to 1% away.
+    monkeypatch.setenv("RISK_MAX_SL_ROI", "50")
+    fx, rest, eng = make()
+    r = await eng.open_position(symbol="BTCUSDT", side="LONG", qty=0.01, leverage=50, stop_loss=58200)
+    assert r["ok"], r
+    o = posts(fx, "/place_order")[0]
+    assert o["slPrice"] == "59400" and any("RISK_MAX_SL_ROI" in w for w in r["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_risk_max_sl_roi_off_keeps_stop_loss(monkeypatch):
+    monkeypatch.delenv("RISK_MAX_SL_ROI", raising=False)
+    fx, rest, eng = make()
+    r = await eng.open_position(symbol="BTCUSDT", side="SHORT", qty=0.01, leverage=50, stop_loss=61800)
+    assert r["ok"], r
+    assert posts(fx, "/place_order")[0]["slPrice"] == "61800"
