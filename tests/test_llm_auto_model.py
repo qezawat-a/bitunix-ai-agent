@@ -176,3 +176,25 @@ def test_strict_probe_skips_model_that_cannot_call_tools(monkeypatch):
     l = LLM("custom", "k", "auto", "https://x.test/v1")
     r = asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
     assert l.model == "deepseek-chat" and "deepseek-chat" in r["content"]
+
+
+def test_dead_provider_prefix_skipped_whole(monkeypatch):
+    import json
+    calls = []
+
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "cl/claude-opus-5"}, {"id": "cl/claude-sonnet-5"},
+                                                      {"id": "cl/gpt-5.5"}, {"id": "or/deepseek-v3"}]})
+        m = json.loads(req.content)["model"]
+        calls.append(m)
+        if m.startswith("cl/"):
+            return httpx.Response(503, json={"error": {"message": "[cline/x] [402]: insufficient_credits"}})
+        if m == "auto":
+            return httpx.Response(404, json={"error": {"code": "model_not_found"}})
+        return _ok(m)
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
+    assert l.model == "or/deepseek-v3"
+    assert sum(c.startswith("cl/") for c in calls) == 1     # one dead cl/ model, then the whole prefix is skipped

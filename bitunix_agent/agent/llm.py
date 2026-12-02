@@ -38,6 +38,11 @@ _STRONG = ("opus", "sonnet", "claude", "gpt-5", "gpt-4.1", "o3", "o4", "gemini-2
            "grok-3", "grok-4", "mistral-large", "llama-4-maverick", "405b", "minimax-m")
 _WEAK_TIER = ("lite", "small", "mini", "flash", "haiku", "air")   # usable but last resort
 _SKIP_WEAK = ("nano", "tiny", "micro", "distill", "gemma-2b", "gemma-3-1b", "phi-")
+# errors that mean the whole provider behind a router prefix (cl/, gh/, kc/ ...) is unusable for this key:
+# bad token, no licence, no credits/plan. Then every model with that prefix is skipped, not tried one by one.
+_ACCOUNT_ERRS = ("invalid_token", "invalid token", "invalid api key", "invalid_api_key", "unauthorized", "unauthenticated",
+                 "not licensed", "insufficient_credits", "insufficient credits", "no active plan", "bad-credentials",
+                 "forbidden", "permission_error", "[401]", "[402]", "[403]")
 _MODEL_ERRS = ("timeout/network", "model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
                "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints")
 
@@ -53,6 +58,7 @@ class LLM:
         self.auto = str(model or "").strip().lower() in AUTO_NAMES and provider != "anthropic"
         self.model = "" if self.auto else (model or PROVIDERS[provider]["model"])
         self._bad_until: dict[str, float] = {}
+        self._bad_prefix_until: dict[str, float] = {}
         self._probing = False
         self._pick_lock: asyncio.Lock | None = None
         self.temperature = temperature
@@ -199,13 +205,25 @@ class LLM:
             return False
         return False
 
-    def _mark_bad(self, mid: str) -> None:
-        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600): limits that reset come back by themselves."""
+    @staticmethod
+    def _prefix(mid: str) -> str:
+        return mid.split("/", 1)[0] + "/" if "/" in mid else ""
+
+    def _mark_bad(self, mid: str, err: str = "") -> None:
+        """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600): limits that reset come back by themselves.
+        When the error says the provider account itself is dead (token/licence/credits), skip its whole prefix."""
         try:
             cd = float(os.getenv("LLM_AUTO_COOLDOWN_SEC", "600"))
         except ValueError:
             cd = 600.0
         self._bad_until[mid] = time.time() + cd
+        pre = self._prefix(mid)
+        if pre and any(x in err.lower() for x in _ACCOUNT_ERRS):
+            self._bad_prefix_until[pre] = time.time() + cd
+            log.warning("LLM auto model: provider %s* unusable for this key (%s); skipping all its models", pre, err[:80])
+
+    def _usable(self, mid: str, now: float) -> bool:
+        return self._bad_until.get(mid, 0) <= now and self._bad_prefix_until.get(self._prefix(mid), 0) <= now
 
     async def pick_model(self) -> str:
         try:
@@ -215,7 +233,7 @@ class LLM:
             listed = []
         # routers with their own smart routing (NovaRoute etc.) accept model="auto": try it first, then the list
         now = time.time()
-        ids = [i for i in self._ordered(listed + ["auto"]) if self._bad_until.get(i, 0) <= now]
+        ids = [i for i in self._ordered(listed + ["auto"]) if self._usable(i, now)]
         if "auto" in ids and not any(p.strip() for p in os.getenv("LLM_MODEL_PREFER", "").split(",")):
             ids = ["auto"] + [i for i in ids if i != "auto"]
         if not ids:
@@ -226,7 +244,13 @@ class LLM:
                        "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}}}]
         probe_msg = "Call the ping tool with n set to 17 times 3. Do not answer in text." if strict else "ok"
         last = ""
-        for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
+        tries = int(float(os.getenv("LLM_AUTO_MAX_TRIES", "40") or 40))
+        for mid in ids:
+            if tries <= 0:
+                break
+            if not self._usable(mid, time.time()):   # its provider died earlier in this same pick
+                continue
+            tries -= 1
             try:
                 self._probing = True
                 resp = await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": probe_msg}],
@@ -240,7 +264,7 @@ class LLM:
             except Exception as e:  # noqa: BLE001
                 self._probing = False
                 last = str(e)[:200]
-                self._mark_bad(mid)
+                self._mark_bad(mid, str(e))
                 log.warning("LLM auto model: %s failed (%s)", mid, last[:120])
         raise RuntimeError(f"LLM auto model: no listed model answered. Last error: {last}")
 
@@ -262,7 +286,7 @@ class LLM:
                         f"http {c}" in low for c in ("401", "402", "403", "404", "429", "500", "502", "503", "504", "530")):
                     raise
                 log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:120])
-                self._mark_bad(self.model)
+                self._mark_bad(self.model, str(e))
                 self.model = ""
         raise RuntimeError("LLM auto model: several models failed in a row")
 
