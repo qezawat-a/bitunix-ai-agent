@@ -340,8 +340,18 @@ class TradingEngine:
                     if new_sl is not None:
                         new_sl = rules.round_price(new_sl)
                         try:
-                            await self.set_tpsl(symbol=symbol, position_id=pos["positionId"], stop_loss=new_sl,
-                                                sl_stop_type=sl_stop_type)
+                            # The SL attached to the order lives as its own TP/SL order (with slQty): modify THAT one,
+                            # so the position never ends up with two stop-losses.
+                            attached = [o for o in (await self.rest.get_pending_tpsl_orders(
+                                symbol=symbol, positionId=pos["positionId"]) or []) if o.get("slPrice") not in (None, "", "0", 0)]
+                            if attached:
+                                for o in attached:
+                                    await self.rest.modify_tpsl_order(orderId=o["id"] if o.get("id") else o.get("orderId"),
+                                                                      slPrice=new_sl, slStopType=o.get("slStopType") or sl_stop_type,
+                                                                      **({"slQty": o["slQty"]} if o.get("slQty") else {}))
+                            else:
+                                await self.set_tpsl(symbol=symbol, position_id=pos["positionId"], stop_loss=new_sl,
+                                                    sl_stop_type=sl_stop_type)
                             sl_note = ((sl_note + "; ") if sl_note else "") + f"{why}; moved to {new_sl}"
                             sl = new_sl
                         except Exception as e:
