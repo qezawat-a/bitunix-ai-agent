@@ -31,6 +31,13 @@ AUTO_NAMES = {"auto", "autosetmodelbykey", "auto_set_model_by_key", "auto-set-mo
 _SKIP = ("embed", "whisper", "tts", "audio", "speech", "transcri", "dall-e", "image", "moderation",
          "guard", "rerank", "orpheus", "safeguard", "ocr", "video")
 # errors that mean "this model can't serve us" (gone, not allowed, out of quota): try the next one
+# LLM_MODEL=auto ranking: strong models are tried first, weak ones last or never (they botch tool calls).
+# Name parts, matched case-insensitively. Extend/override with LLM_MODEL_STRONG / LLM_MODEL_SKIP (comma lists).
+_STRONG = ("opus", "sonnet", "claude", "gpt-5", "gpt-4.1", "o3", "o4", "gemini-2.5-pro", "gemini-3", "deepseek",
+           "kimi-k2", "qwen3-max", "qwen3-235b", "qwen3-coder", "qwen-max", "glm-4.5", "glm-4.6", "glm-4.7", "glm-5",
+           "grok-3", "grok-4", "mistral-large", "llama-4-maverick", "405b", "minimax-m")
+_WEAK_TIER = ("lite", "small", "mini", "flash", "haiku", "air")   # usable but last resort
+_SKIP_WEAK = ("nano", "tiny", "micro", "distill", "gemma-2b", "gemma-3-1b", "phi-")
 _MODEL_ERRS = ("timeout/network", "model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
                "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints")
 
@@ -127,11 +134,70 @@ class LLM:
         ids = [m.get("id") if isinstance(m, dict) else str(m) for m in rows or []]
         return [i for i in ids if i and not any(x in i.lower() for x in _SKIP)]
 
+    @staticmethod
+    def _env_list(name: str) -> list[str]:
+        return [p.strip().lower() for p in os.getenv(name, "").split(",") if p.strip()]
+
+    @staticmethod
+    def _size_b(mid: str) -> float | None:
+        """Largest parameter count in the name (qwen3-30b-a3b -> 30, llama-3.1-8b -> 8); None when the name has none."""
+        import re
+        nums = [float(x) for x in re.findall(r"(?<![a-z])(\d+(?:\.\d+)?)b(?![a-z])", mid.lower())]
+        return max(nums) if nums else None
+
+    @staticmethod
+    def _has(low: str, parts) -> bool:
+        """Name part at a word start (so 'mini' matches gpt-4o-mini but not gemini)."""
+        import re
+        return any(re.search(rf"(?<![a-z0-9]){re.escape(x)}", low) for x in parts if x)
+
+    def _tier(self, mid: str) -> int:
+        """3 strong, 2 normal / unknown / the router's own 'auto', 1 weak (last resort), 0 never used."""
+        low = mid.lower()
+        _in = self._has
+        try:
+            min_b = float(os.getenv("LLM_AUTO_MIN_B", "30") or 30)
+        except ValueError:
+            min_b = 30.0
+        strong = list(_STRONG) + self._env_list("LLM_MODEL_STRONG")
+        if _in(low, self._env_list("LLM_MODEL_SKIP")):
+            return 0
+        size = self._size_b(low)
+        if size is not None and size < min_b:
+            return 0
+        if _in(low, _SKIP_WEAK) and not _in(low, self._env_list("LLM_MODEL_STRONG")):
+            return 0
+        weak = _in(low, _WEAK_TIER)
+        if _in(low, strong):
+            return 2 if weak and not (size and size >= min_b) else 3
+        if low == "auto":
+            return 2
+        return 1 if weak else 2
+
     def _ordered(self, ids: list[str]) -> list[str]:
-        """LLM_MODEL_PREFER (comma list of names or name parts) goes first, in that order; the rest keep the endpoint's order."""
-        prefer = [p.strip().lower() for p in os.getenv("LLM_MODEL_PREFER", "").split(",") if p.strip()]
+        """LLM_MODEL_PREFER (comma list of names or name parts) goes first, in that order. The rest are ranked
+        strong -> normal (router 'auto' first among these) -> weak; models too small to drive the tools are dropped."""
+        prefer = self._env_list("LLM_MODEL_PREFER")
         first = [i for p in prefer for i in ids if p in i.lower()]
-        return list(dict.fromkeys(first + ids))
+        rest = [i for i in ids if self._tier(i) > 0]
+        rest.sort(key=lambda i: (-self._tier(i), 0 if i == "auto" else 1))   # stable: keeps the endpoint's order
+        return list(dict.fromkeys(first + rest))
+
+    @staticmethod
+    def _probe_passed(resp) -> bool:
+        """Strict probe: the model must really call the tool with the right answer (17*3=51), not just reply."""
+        try:
+            msg = resp.choices[0].message
+            for tc in (getattr(msg, "tool_calls", None) or []):
+                fn = tc.function if hasattr(tc, "function") else tc["function"]
+                name = fn.name if hasattr(fn, "name") else fn["name"]
+                args = fn.arguments if hasattr(fn, "arguments") else fn["arguments"]
+                args = json.loads(args) if isinstance(args, str) else (args or {})
+                if name == "ping" and str(args.get("n")).strip() in ("51", "51.0"):
+                    return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
 
     def _mark_bad(self, mid: str) -> None:
         """Skip a failed model for LLM_AUTO_COOLDOWN_SEC (default 600): limits that reset come back by themselves."""
@@ -155,15 +221,19 @@ class LLM:
         if not ids:
             raise RuntimeError("LLM auto model: the endpoint lists no usable chat model for this key"
                                + " (every listed model failed in the last few minutes)")
-        probe_tool = [{"type": "function", "function": {"name": "ping", "description": "ping",
-                                                        "parameters": {"type": "object", "properties": {}}}}]
+        strict = os.getenv("LLM_AUTO_STRICT_PROBE", "true").strip().lower() not in ("0", "false", "no", "off")
+        probe_tool = [{"type": "function", "function": {"name": "ping", "description": "Report a number.",
+                       "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}}}]
+        probe_msg = "Call the ping tool with n set to 17 times 3. Do not answer in text." if strict else "ok"
         last = ""
         for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
             try:
                 self._probing = True
-                await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": "ok"}],
-                                                          tools=probe_tool, max_tokens=5)
+                resp = await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": probe_msg}],
+                                                                 tools=probe_tool, max_tokens=60 if strict else 5)
                 self._probing = False
+                if strict and not self._probe_passed(resp):
+                    raise RuntimeError("too weak: failed the tool-call probe (17*3 via ping)")
                 self.model = mid
                 log.info("LLM auto model -> %s", mid)
                 return mid
