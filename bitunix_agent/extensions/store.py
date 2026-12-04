@@ -34,7 +34,7 @@ KNOWN = {
     "SLACK_PROXY": "http proxy for Slack", "API_TOKEN": "HTTP API bearer token", "TIMEZONE": "e.g. Asia/Tehran",
     "WATCH_SYMBOLS": "comma list", "GITHUB_TOKEN": "GitHub token for clone/push of private repos",
     "WORKSPACE_DIR": "folder for projects J-Rock works on", "SHELL_TIMEOUT": "seconds per shell command",
-    "DATABASE_URL": "Postgres/Neon URL; memory, settings, skills and MCP survive redeploys (restart needed)",
+    "DATABASE_URL": "Postgres/Neon URL; memory, settings, skills and MCP survive redeploys (restart needed; reached over TCP or Neon HTTPS, see DB_TRANSPORT)",
     "API_HOST": "listen address, keep 0.0.0.0 (never a domain)", "API_PORT": "listen port, default 8080",
 }
 NEEDS_RESTART = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_PROXY", "TELEGRAM_API_URL", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_PROXY",
