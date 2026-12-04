@@ -1,8 +1,8 @@
 """Tool registry for the agent.
 
 Two layers:
-1. api_<endpoint>: one tool per official REST endpoint (35), JSON schema generated from the official spec
-   (every parameter, type, enum and requirement), so the model can reach anything the API offers.
+1. api_<call>: one tool per Toobit client call (exchange/toobit/tool_spec.py): market data, account, positions, orders,
+   plan orders and TP/SL, each naming the Toobit endpoint(s) (API v2, or v1 where v2 has none) it uses.
 2. Smart tools: sizing, opening/closing in either position mode, TP/SL, trailing stops, ladders, analysis,
    scanners, alerts, schedules, live WebSocket data, risk controls, journal, memory, calculator.
 """
@@ -18,11 +18,11 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
-from ..exchange.errors import BitunixAPIError, BitunixNetworkError, ValidationError
-from ..exchange.spec_generated import SPEC
-from ..exchange.symbols import normalize_symbol
+from ..exchange.errors import ExchangeAPIError, ExchangeNetworkError, ValidationError
+from ..exchange.symbols import fmt_decimal, normalize_symbol
+from ..exchange.toobit.rest import KLINE_INTERVALS
+from ..exchange.toobit.tool_spec import TOOL_SPEC, WS_CHANNELS
 from ..engine.trading import pos_direction
-from ..exchange.ws_spec import WS_CHANNELS
 
 JSON_T = {"string": "string", "int": "integer", "bool": "boolean", "list": "array"}
 
@@ -99,15 +99,9 @@ def safe_eval(expr: str) -> float:
 
 
 # ---------------------------------------------------------------------- registry
-def build_tools(exchange: str = "bitunix") -> dict[str, Tool]:
-    """exchange: bitunix (default, unchanged) or toobit. On Toobit the api_* tools keep the Bitunix-style names and
-    parameters (qty in base coin, symbol BTCUSDT) and are translated by the Toobit client; endpoints without a Toobit
-    equivalent are left out, and raw_request takes Toobit paths."""
+def build_tools(exchange: str = "toobit") -> dict[str, Tool]:
+    """All agent tools (J-Rock is Toobit-only; `exchange` is accepted for old callers and ignored)."""
     tools: dict[str, Tool] = {}
-    toobit = exchange == "toobit"
-    ex_name = "Toobit" if toobit else "Bitunix"
-    if toobit:
-        from ..exchange.toobit.rest import KLINE_INTERVALS as _TB_IV, ToobitREST as _TB
 
     def add(name, desc, params, mutating=False):
         def deco(fn):
@@ -115,21 +109,13 @@ def build_tools(exchange: str = "bitunix") -> dict[str, Tool]:
             return fn
         return deco
 
-    # ---------------- 1) raw endpoints, generated from the official spec
-    for key, ep in SPEC.items():
-        if toobit and key not in _TB.SUPPORTED:
-            continue
+    # ---------------- 1) api_* tools: one per Toobit client call
+    for key, ep in TOOL_SPEC.items():
         props = {p["name"]: _param_schema(p) for p in ep["params"]}
         req = [p["name"] for p in ep["params"] if p["required"]]
-        rules = "; ".join(json.dumps(r) for r in ep["rules"])
-        if toobit:
-            if key == "get_kline":
-                props["interval"] = {**props.get("interval", {}), "enum": list(_TB_IV)}
-            desc = (f"Toobit USDT-M futures, Bitunix-style call '{key}' translated by the Toobit client (symbol BTCUSDT, qty in "
-                    f"BASE coin, side BUY/SELL + tradeSide OPEN/CLOSE, positionId like BTCUSDT:LONG; Toobit TP and SL are separate orders).")
-        else:
-            desc = (f"Official Bitunix futures endpoint {ep['method']} {ep['path']} ({'public' if ep['public'] else 'signed'}). "
-                    + (" ".join(ep["notes"]) + " " if ep["notes"] else "") + (f"Rules: {rules}" if rules else ""))
+        desc = (f"Toobit USDT-M futures: {'; '.join(ep['toobit'])} ({'public' if ep['public'] else 'signed'}). "
+                "J-Rock conventions: symbol BTCUSDT, qty in BASE coin, side BUY/SELL + tradeSide OPEN/CLOSE, positionId "
+                "BTCUSDT:LONG. " + (ep["notes"] or ""))
 
         def make(k):
             async def fn(ctx: ToolContext, **args):
@@ -177,7 +163,7 @@ def build_tools(exchange: str = "bitunix") -> dict[str, Tool]:
             for _ in range(10):  # the market fill shows up as a position within a few seconds
                 await asyncio.sleep(1.0)
                 lad = await eng.set_tp_ladder(symbol=a["symbol"], side=a.get("side"), prices=ladder,
-                                              tp_stop_type=a.get("tp_stop_type"))  # None = exchange default (Bitunix MARK_PRICE)
+                                              tp_stop_type=a.get("tp_stop_type"))  # None = TOOBIT_TPSL_STOP_TYPE
                 if lad.get("ok") or "no open position" not in str(lad.get("problems")):
                     break
             res["tp_ladder"] = lad
@@ -252,7 +238,6 @@ def build_tools(exchange: str = "bitunix") -> dict[str, Tool]:
         eng = ctx.services.engine
         p = Decimal(str(price)) if price else await eng.mark_price(symbol)
         q, how = await eng.compute_qty(symbol, price=p, **a)
-        from ..exchange.validation import fmt_decimal
         return {"qty": fmt_decimal(q), "price": str(p), "notional_usdt": fmt_decimal(q * p), "how": how,
                 "margin_needed": str(q * p / a["leverage"]) if a.get("leverage") else None}
 
@@ -272,7 +257,7 @@ def build_tools(exchange: str = "bitunix") -> dict[str, Tool]:
         return await ctx.services.engine.market_snapshot(symbol)
 
     @add("technical_analysis", "Indicators from closed candles: EMA20/50/200, RSI, MACD, Bollinger, ATR, StochRSI, ADX, VWAP, swings, trend.",
-         _obj({"symbol": S, "interval": {"type": "string", "enum": list(_TB_IV) if toobit else next(p["enum"] for p in SPEC["get_kline"]["params"] if p["name"] == "interval")},
+         _obj({"symbol": S, "interval": {"type": "string", "enum": list(KLINE_INTERVALS)},
                "limit": I, "kline_type": {"type": "string", "enum": ["LAST_PRICE", "MARK_PRICE"]}}, ["symbol"]))
     async def _ta(ctx, symbol, interval="1h", limit=200, kline_type="LAST_PRICE"):
         return await ctx.services.engine.technical_analysis(symbol, interval, limit, kline_type)
@@ -442,34 +427,34 @@ def build_tools(exchange: str = "bitunix") -> dict[str, Tool]:
         return ctx.services.db.pending_confirmations(ctx.chat_id)
 
     # ---------------- knowledge & utilities
-    @add("api_docs", ("Read the Bitunix-style spec J-Rock's api_* tools follow (on Toobit they are translated; Toobit docs: "
-                      "https://api-docs.toobit.com). " if toobit else "Read the official spec of a Bitunix endpoint or WebSocket channel (params, enums, rules, notes, response fields, doc URL). ")
-         + "Call with no name to list everything.", _obj({"name": S}))
+    @add("api_docs", "Read the spec of a J-Rock api_* tool (parameters, enums, the Toobit endpoint(s) it calls and their docs), "
+         "a WebSocket channel, or a Toobit error code (e.g. -1121). Toobit docs: https://api-docs.toobit.com. "
+         "Call with no name to list everything.", _obj({"name": S}))
     async def _docs(ctx, name=None):
         if not name:
-            return {"rest_endpoints": {k: f"{v['method']} {v['path']}" for k, v in SPEC.items()}, "ws_channels": list(WS_CHANNELS)}
-        name = name.replace("api_", "")
-        if name in SPEC:
-            return SPEC[name]
+            return {"rest_calls": {k: "; ".join(v["toobit"]) for k, v in TOOL_SPEC.items()}, "ws_channels": list(WS_CHANNELS)}
+        name = str(name).replace("api_", "")
+        if name in TOOL_SPEC:
+            return TOOL_SPEC[name]
         if name in WS_CHANNELS:
             return WS_CHANNELS[name]
         from ..exchange.errors import ERROR_CODES, FIX_HINTS
-        if name.isdigit():
+        if name.lstrip("-").isdigit():
             c = int(name)
             return {"code": c, "official": ERROR_CODES.get(c), "hint": FIX_HINTS.get(c)}
-        return {"error": f"unknown {name}", "available": list(SPEC) + list(WS_CHANNELS)}
+        return {"error": f"unknown {name}", "available": list(TOOL_SPEC) + list(WS_CHANNELS)}
 
-    @add("raw_request", ("Signed request to any Toobit path, e.g. GET /api/v1/futures/todayPnl (params go in the query string, "
-                         "Toobit native names: BTC-SWAP-USDT, quantity in contracts)." if toobit else
-                         "Signed request to any Bitunix futures path (for endpoints added after this build). GET params go in params, POST in params as body."),
-         _obj({"method": {"type": "string", "enum": ["GET", "POST", "PUT", "DELETE"] if toobit else ["GET", "POST"]}, "path": S,
-               "params": {"type": "object"}, "signed": B}, ["method", "path"]), mutating=True)
-    async def _raw(ctx, method, path, params=None, signed=True):
-        if toobit:
-            return await ctx.services.rest.request(method.upper(), path, query=params or {}, signed=signed)
-        if method == "GET":
-            return await ctx.services.rest.request("GET", path, query=params or {}, signed=signed)
-        return await ctx.services.rest.request("POST", path, body=params or {}, signed=signed)
+    @add("raw_request", "Request to any Toobit path, e.g. GET /api/v1/futures/todayPnl or GET /api/v2/futures/open-orders. "
+         "params go in the query string (signed when signed=true); json_body (JSON text of an object or array) is sent as a compact JSON body, "
+         "as v2 POST /api/v2/futures/batch-orders needs. Toobit native names: BTC-SWAP-USDT, quantity in contracts. "
+         "A v2 answer returns its data.",
+         _obj({"method": {"type": "string", "enum": ["GET", "POST", "PUT", "DELETE"]}, "path": S, "params": {"type": "object"},
+               "json_body": {"type": "string", "description": "JSON text (object or array) sent as the body, for v2 JSON endpoints"}, "signed": B},
+              ["method", "path"]), mutating=True)
+    async def _raw(ctx, method, path, params=None, signed=True, json_body=None):
+        if isinstance(json_body, str):
+            json_body = json.loads(json_body) if json_body.strip() else None
+        return await ctx.services.rest.request(method.upper(), path, query=params or {}, body=json_body, signed=signed)
 
     @add("calculator", "Evaluate arithmetic (+ - * / ** %, sqrt, log, exp, min, max, round, abs).", _obj({"expression": S}, ["expression"]))
     async def _calc(ctx, expression):
@@ -489,7 +474,7 @@ def build_tools(exchange: str = "bitunix") -> dict[str, Tool]:
     async def _journal(ctx, limit=20):
         return ctx.services.db.journal_rows(limit)
 
-    @add("server_time", f"Current UTC and local time, and the client clock offset vs the {ex_name} server.", _obj({}))
+    @add("server_time", "Current UTC and local time, and the client clock offset vs the Toobit server.", _obj({}))
     async def _time(ctx):
         return {"utc_ms": int(time.time() * 1000), "utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
                 "clock_offset_ms": ctx.services.rest.clock_offset_ms}
@@ -531,7 +516,7 @@ class ToolExecutor:
             if tool.mutating:
                 self.s.db.journal(ctx.chat_id, name, args, res, not (isinstance(res, dict) and res.get("ok") is False))
             return res
-        except (BitunixAPIError, ValidationError, BitunixNetworkError) as e:
+        except (ExchangeAPIError, ValidationError, ExchangeNetworkError) as e:
             if tool.mutating:
                 self.s.db.journal(ctx.chat_id, name, args, e.to_dict(), False)
             return {**e.to_dict(), "next_step": "Use the hint to correct the call and try again, or choose another tool. Do not give up."}

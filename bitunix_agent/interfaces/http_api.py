@@ -32,7 +32,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ..agent.tools import ToolContext
 from .mcp_http import build_mcp_endpoint
 
-log = logging.getLogger("bitunix.api")
+log = logging.getLogger("jrock.api")
 
 
 def _json(data: Any, status: int = 200) -> JSONResponse:

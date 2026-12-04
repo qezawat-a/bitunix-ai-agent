@@ -1,0 +1,1576 @@
+
+    Account & Trades (v2) | toobit API Documentation
+    Skip to content
+SearchK
+ Main Navigation API DocsAgent Trade KitEnglish
+简体中文
+English
+简体中文
+Appearance
+MenuReturn to top
+ Sidebar Navigation
+Integration Guide
+Introduction
+Basic Information
+Code Examples
+Changelog
+User & Permissions
+User API (v2)
+Spot
+Examples
+Wallet Endpoints
+Market Data Endpoints
+Websocket Market Streams
+Spot Account/Trade
+Account/Trades (v2)
+User Data Streams
+Error Codes
+USDT-M
+Examples
+Market Data Endpoints
+Websocket Market Streams
+Account/Trades Endpoints
+Account/Trades (v2)
+User Data Streams
+Error Codes
+Copy Trading
+Examples
+Leader Endpoints
+Follower Endpoints
+Affiliate
+Affiliate Endpoints
+On this page
+Account & Trades (v2) ​
+REST API v2 for USDT-M / USDC-M under /api/v2/futures. Paths use kebab-case. For spot / shared account v2 (e.g. balance flow on /api/v2/account), see Account & Trades (v2).
+Overview ​
+Successful responses use:
+json{ "code": 200, "msg": "success", "data": { } }
+1
+code = 200 on success; errors use negative codes (see Error codes).
+Lists wrap rows in data as a JSON array (e.g. open orders, trades). Batch new order returns an array of { "code", "order" } per item.
+See Basic information for SIGNED and JSON request body (v2) (same page).
+Wire format (JSON): Integer timestamps and ids that are 64-bit in the system are sent as strings in JSON (not unquoted numbers). Null fields are usually omitted from the body (you will not see "field": null for most optional keys). Optional fields such as stopPrice or triggerBy only appear in the response when they have a value.
+Enum parameters (reference) ​
+See each endpoint's parameter table for its supported enum values.
+Parameter | Allowed values |
+category | USDT (USDT-M), USDC (USDC-M) |
+side | BUY, SELL |
+positionSide | LONG, SHORT |
+type | Regular order: LIMIT limit order, MARKET market order
+Plan order: STOP converts to limit order on trigger, STOP_MARKET converts to market order on trigger
+Update plan order body: STOP |
+stopCategory | STOP plan orders, STOP_PROFIT_LOSS TP/SL orders |
+timeInForce | GTC, FOK, IOC, POST_ONLY |
+triggerBy / tpTriggerBy / slTriggerBy | CONTRACT_PRICE, MARK_PRICE |
+tpOrderType / slOrderType | MARKET, LIMIT |
+stopOrderType | TAKE_PROFIT, STOP_LOSS |
+stopType | FIXED_STOP, TRAILING_STOP |
+fallbackType | RATE, PRICE |
+New regular order (TRADE) ​
+POST /api/v2/futures/order
+Weight：1 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | YES | Contract symbol id |
+side | STRING | YES | BUY or SELL |
+positionSide | STRING | YES | LONG or SHORT |
+type | STRING | YES | LIMIT or MARKET |
+newClientOrderId | STRING | YES | Client order id |
+quantity | DECIMAL | NO | Order quantity (unit: contracts); at least one of quantity / valueQuantity must be non-zero |
+valueQuantity | DECIMAL | NO | USDT notional; at least one of quantity / valueQuantity must be non-zero |
+price | DECIMAL | NO | Required when type = LIMIT; omit for MARKET |
+timeInForce | STRING | NO | One of GTC, FOK, IOC, POST_ONLY. Default GTC. |
+takeProfit | STRING | NO | Take-profit price |
+tpTriggerBy | STRING | NO | Price type used to trigger take-profit: CONTRACT_PRICE, MARK_PRICE |
+tpLimitPrice | STRING | NO | Limit price after take-profit is triggered (when tpOrderType = LIMIT) |
+tpOrderType | STRING | NO | Order type after take-profit is triggered: MARKET, LIMIT |
+stopLoss | STRING | NO | Stop-loss price |
+slTriggerBy | STRING | NO | Price type used to trigger stop-loss: CONTRACT_PRICE, MARK_PRICE |
+slLimitPrice | STRING | NO | Limit price after stop-loss is triggered (when slOrderType = LIMIT) |
+slOrderType | STRING | NO | Order type after stop-loss is triggered: MARKET, LIMIT |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Attached TP/SL ​
+Opening orders can attach TP/SL using takeProfit and stopLoss. Closing orders do not create attached TP/SL orders.
+Each TP/SL order has its own orderId and clientOrderId; it does not inherit the opening order's newClientOrderId. After the opening order executes, query Open plan orders with stopCategory=STOP_PROFIT_LOSS.
+A successful regular-order submission does not mean the attached stop loss is already effective. ORDER_NOT_EFFECTIVE means not yet effective. After the opening order executes, query the attached order to confirm ORDER_NEW (effective and awaiting a trigger), its quantity, and its trigger price.
+The response does not expose an ID linking an attached TP/SL order to its opening order. Neither the opening order ID nor its client ID can directly identify the attached order. Once the attached order's ID is known, query GET /api/v2/futures/algo-order with its orderId, or supply its clientOrderId as origClientOrderId.
+Example stop-loss entry in the open TP/SL list (stopCategory=STOP_PROFIT_LOSS, selected fields):
+json{
+  "code": 200,
+  "msg": "success",
+  "data": [
+    {
+      "orderId": "2124136467689135001",
+      "clientOrderId": "1767952803001",
+      "symbol": "BTC-SWAP-USDT",
+      "side": "SELL",
+      "positionSide": "LONG",
+      "type": "STOP_PROFIT_LOSS_MARKET",
+      "stopOrderType": "STOP_LOSS",
+      "stopType": "FIXED_STOP",
+      "stopPrice": "90000",
+      "origQty": "2",
+      "status": "ORDER_NEW"
+    }
+  ]
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+When multiple opening orders for the same symbol and direction are submitted concurrently, this list cannot guarantee a unique mapping between each opening order and its attached orders.
+Response ​
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1668418485058",
+    "updateTime": "1668418485058",
+    "orderId": "1289182123551455488",
+    "clientOrderId": "test1115",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "19000",
+    "leverage": "2",
+    "origQty": "10",
+    "executedQty": "0",
+    "avgPrice": "0",
+    "marginLocked": "9.5",
+    "type": "LIMIT",
+    "side": "BUY",
+    "positionSide": "LONG",
+    "timeInForce": "GTC",
+    "status": "NEW",
+    "contractMultiplier": "0.001"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+Batch new orders (JSON) (TRADE) ​
+POST /api/v2/futures/batch-orders
+Weight：2 ​
+Content-Type: application/json — request body is a JSON array of order objects. For signing details, see JSON Request Body Signing Examples (API v2).
+Query parameters (signed) ​
+Name | Type | Mandatory | Description |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | required for SIGNED |
+recvWindow | LONG | NO | recv window |
+Request body (JSON array) — each element ​
+Each object carries the same business fields as a single New regular order; semantics match that endpoint’s table.
+Name | Type | Mandatory | Description |
+newClientOrderId | STRING | YES | Client order id |
+symbol | STRING | YES | Contract symbol id |
+side | STRING | YES | BUY or SELL |
+positionSide | STRING | YES | LONG or SHORT |
+type | STRING | YES | LIMIT or MARKET |
+quantity | DECIMAL | NO | Per element quantity (unit: contracts); at least one of quantity / valueQuantity must be non-zero |
+valueQuantity | DECIMAL | NO | USDT notional; at least one of quantity / valueQuantity must be non-zero |
+price | DECIMAL | NO | Required per element when type = LIMIT; defaults to 0 if omitted |
+timeInForce | STRING | NO | One of GTC, FOK, IOC, POST_ONLY; per element defaults to GTC if omitted |
+Response ​
+data is an array of { code, order }; failed legs return order = null, successful legs return an order object.
+json{
+  "code": 200,
+  "msg": "success",
+  "data": [
+    {
+      "code": 200,
+      "order": {
+        "time": "1668418485058",
+        "updateTime": "1668418485058",
+        "orderId": "1289182123551455488",
+        "clientOrderId": "c1",
+        "symbol": "BTC-SWAP-USDT",
+        "price": "19000",
+        "leverage": "2",
+        "origQty": "10",
+        "executedQty": "0",
+        "avgPrice": "0",
+        "marginLocked": "9.5",
+        "type": "LIMIT",
+        "side": "BUY",
+        "positionSide": "LONG",
+        "timeInForce": "GTC",
+        "status": "NEW",
+        "contractMultiplier": "0.001"
+      }
+    },
+    {
+      "code": -2011,
+      "order": null
+    }
+  ]
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+Update regular order (TRADE) ​
+POST /api/v2/futures/order/update
+Weight：2 ​
+Parameters ​
+LIMIT orders only — amend price/size per the parameter table.
+Name | Type | Mandatory | Description |
+orderId | LONG | NO | Mutually exclusive with origClientOrderId; pass one to identify the order |
+origClientOrderId | STRING | NO | Mutually exclusive with orderId; client id of the order to update |
+newClientOrderId | STRING | NO | New client id; default generated if omitted |
+quantity | DECIMAL | NO | New quantity (optional, unit: contracts) |
+valueQuantity | DECIMAL | NO | New value quantity; default 0 |
+price | DECIMAL | NO | New price; default 0 |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952682388",
+    "updateTime": "1767952682388",
+    "orderId": "2124135487564299264",
+    "clientOrderId": "1767952681690",
+    "symbol": "ETH-SWAP-USDT",
+    "price": "4000",
+    "leverage": "20",
+    "origQty": "1",
+    "executedQty": "0",
+    "avgPrice": "0",
+    "marginLocked": "2",
+    "type": "LIMIT",
+    "side": "BUY",
+    "positionSide": "LONG",
+    "timeInForce": "GTC",
+    "status": "NEW",
+    "contractMultiplier": "0.01"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+Cancel one regular order (TRADE) ​
+DELETE /api/v2/futures/order
+Weight：1 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+orderId | LONG | NO | Mutually exclusive with origClientOrderId; pass one to cancel |
+origClientOrderId | STRING | NO | Mutually exclusive with orderId |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1668418485058",
+    "updateTime": "1668418490000",
+    "orderId": "1289182123551455488",
+    "clientOrderId": "test1115",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "19000",
+    "leverage": "2",
+    "origQty": "10",
+    "executedQty": "0",
+    "avgPrice": "0",
+    "marginLocked": "0",
+    "type": "LIMIT",
+    "side": "BUY",
+    "positionSide": "LONG",
+    "timeInForce": "GTC",
+    "status": "CANCELED",
+    "contractMultiplier": "0.001"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+Batch cancel regular orders (TRADE) ​
+DELETE /api/v2/futures/batch-orders
+Weight：3 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | YES | Comma-separated contract symbol ids |
+side | STRING | NO | Optional BUY or SELL; omit = no side filter. No positionSide on this route. |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+data is always null (no order payload, no string enums on this route).
+json{
+  "code": 200,
+  "msg": "success",
+  "data": null
+}
+1
+2
+3
+4
+5
+Get one regular order (USER_DATA) ​
+GET /api/v2/futures/order
+Weight：1 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+orderId | LONG | NO | Mutually exclusive with origClientOrderId; pass one to query |
+origClientOrderId | STRING | NO | Mutually exclusive with orderId |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1668418485058",
+    "updateTime": "1668418485058",
+    "orderId": "1289182123551455488",
+    "clientOrderId": "test1115",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "19000",
+    "leverage": "2",
+    "origQty": "10",
+    "executedQty": "0",
+    "avgPrice": "0",
+    "marginLocked": "9.5",
+    "type": "LIMIT",
+    "side": "BUY",
+    "positionSide": "LONG",
+    "timeInForce": "GTC",
+    "status": "NEW",
+    "contractMultiplier": "0.001"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+Open regular orders (USER_DATA) ​
+GET /api/v2/futures/open-orders
+Weight：1 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | NO | Filter by symbol id; empty = all |
+orderId | LONG | NO | Cursor |
+limit | INT | NO | default 20, min 1, max 1000 |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+json{
+  "code": 200,
+  "msg": "success",
+  "data": [
+    {
+      "time": "1668418485058",
+      "updateTime": "1668418485058",
+      "orderId": "1289182123551455488",
+      "clientOrderId": "test1115",
+      "symbol": "BTC-SWAP-USDT",
+      "price": "19000",
+      "leverage": "2",
+      "origQty": "10",
+      "executedQty": "0",
+      "avgPrice": "0",
+      "marginLocked": "9.5",
+      "type": "LIMIT",
+      "side": "BUY",
+      "positionSide": "LONG",
+      "timeInForce": "GTC",
+      "status": "NEW",
+      "contractMultiplier": "0.001"
+    }
+  ]
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+History regular orders (USER_DATA) ​
+GET /api/v2/futures/history-orders
+Weight：5 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | NO | Filter by symbol id; empty = all |
+orderId | LONG | NO | Cursor; default 0 |
+startTime | LONG | NO | Start (ms); default rolling window if <= 0 |
+endTime | LONG | NO | End (ms) |
+limit | INT | NO | default 20, min 1, max 1000 |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+json{
+  "code": 200,
+  "msg": "success",
+  "data": [
+    {
+      "time": "1668418485058",
+      "updateTime": "1668418485058",
+      "orderId": "1289182123551455488",
+      "clientOrderId": "test1115",
+      "symbol": "BTC-SWAP-USDT",
+      "price": "19000",
+      "leverage": "2",
+      "origQty": "10",
+      "executedQty": "0",
+      "avgPrice": "0",
+      "marginLocked": "9.5",
+      "type": "LIMIT",
+      "side": "BUY",
+      "positionSide": "LONG",
+      "timeInForce": "GTC",
+      "status": "NEW",
+      "contractMultiplier": "0.001"
+    }
+  ]
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+User trades (USER_DATA) ​
+GET /api/v2/futures/user-trades
+Weight：5 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | YES | Contract symbol id |
+fromId | LONG | NO | default 0 |
+toId | LONG | NO | default 0 |
+startTime | LONG | NO | Start (ms) |
+endTime | LONG | NO | End (ms) |
+limit | INT | NO | default 20, min 1, max 1000 |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+json{
+  "code": 200,
+  "msg": "success",
+  "data": [
+    {
+      "time": "1668419000000",
+      "createdTime": "1668419000100",
+      "id": "9876543210",
+      "orderId": "1289182123551455488",
+      "matchOrderId": "1289182123551456000",
+      "matchAccountId": "10001",
+      "accountId": "122216245228131",
+      "symbol": "BTC-SWAP-USDT",
+      "price": "19000",
+      "qty": "1",
+      "commissionAsset": "USDT",
+      "commission": "0.01",
+      "makerRebate": "0",
+      "type": "LIMIT",
+      "side": "BUY",
+      "positionSide": "LONG",
+      "realizedPnl": "0",
+      "ticketId": "t1",
+      "isMaker": true,
+      "matchOrderStrategy": 0
+    }
+  ]
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+26
+27
+28
+New plan order (TRADE) ​
+POST /api/v2/futures/algo-order
+Only STOP and STOP_MARKET can be created. Creating position TP/SL with type=STOP_PROFIT_LOSS is not supported. To protect an existing position, use Set Trading Stop; there is currently no equivalent V2 creation endpoint.
+Weight：1 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | YES | Contract symbol id |
+side | STRING | YES | BUY or SELL |
+positionSide | STRING | YES | LONG or SHORT |
+type | STRING | YES | STOP or STOP_MARKET |
+stopPrice | DECIMAL | YES | Trigger price; must be greater than 0 |
+newClientOrderId | STRING | YES | Client order id |
+quantity | DECIMAL | NO | Order quantity (unit: contracts); at least one of quantity / valueQuantity must be non-zero |
+valueQuantity | DECIMAL | NO | USDT notional; at least one of quantity / valueQuantity must be non-zero |
+price | DECIMAL | NO | Required when type = STOP (limit price after trigger); omit for STOP_MARKET |
+timeInForce | STRING | NO | One of GTC, FOK, IOC, POST_ONLY; default GTC if omitted |
+triggerBy | STRING | NO | Defaults to CONTRACT_PRICE (latest contract price); plan orders created by this endpoint trigger on the latest contract price |
+takeProfit | STRING | NO | Take-profit price |
+tpTriggerBy | STRING | NO | Price type used to trigger take-profit: CONTRACT_PRICE, MARK_PRICE |
+tpLimitPrice | STRING | NO | Limit price after take-profit is triggered (when tpOrderType = LIMIT) |
+tpOrderType | STRING | NO | Order type after take-profit is triggered: MARKET, LIMIT |
+stopLoss | STRING | NO | Stop-loss price |
+slTriggerBy | STRING | NO | Price type used to trigger stop-loss: CONTRACT_PRICE, MARK_PRICE |
+slLimitPrice | STRING | NO | Limit price after stop-loss is triggered (when slOrderType = LIMIT) |
+slOrderType | STRING | NO | Order type after stop-loss is triggered: MARKET, LIMIT |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Conditional closing orders ​
+STOP and STOP_MARKET can close positions conditionally. stopOrderType and stopType are not request parameters for this endpoint.
+Position to close | side | positionSide |
+Long | SELL | LONG |
+Short | BUY | SHORT |
+Conditional closing orders use a specified quantity. They do not bind to a unique position ID or automatically expand when the position grows. quantity=0 does not mean close the entire position. For full-position TP/SL, use the V1 trading-stop endpoint.
+Conditional closing orders created here belong to the plan-order family. Use stopCategory=STOP for list queries; they do not appear in results filtered by stopCategory=STOP_PROFIT_LOSS.
+Request and response examples ​
+These examples assume a latest contract price of 100000, at least 2 contracts held on the relevant side, and quantities that meet contract rules. Replace request placeholders; see General Info for signing. Responses illustrate the format, not live trading results.
+Long stop loss: submit a market close of 2 long contracts when the price falls to 90000.
+httpPOST /api/v2/futures/algo-order?symbol=BTC-SWAP-USDT&side=SELL&positionSide=LONG&type=STOP_MARKET&quantity=2&stopPrice=90000&triggerBy=CONTRACT_PRICE&newClientOrderId=long-sl-001&category=USDT&recvWindow=5000&timestamp=<TIMESTAMP>&signature=<SIGNATURE> HTTP/1.1
+Host: api.toobit.com
+X-BB-APIKEY: <API_KEY>
+1
+2
+3
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952799216",
+    "orderId": "2124136467689134848",
+    "clientOrderId": "long-sl-001",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "0",
+    "leverage": "20",
+    "origQty": "2",
+    "type": "STOP_MARKET",
+    "side": "SELL",
+    "positionSide": "LONG",
+    "status": "ORDER_NEW",
+    "stopPrice": "90000",
+    "triggerBy": "CONTRACT_PRICE"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+Short stop loss: submit a market close of 2 short contracts when the price rises to 110000.
+httpPOST /api/v2/futures/algo-order?symbol=BTC-SWAP-USDT&side=BUY&positionSide=SHORT&type=STOP_MARKET&quantity=2&stopPrice=110000&triggerBy=CONTRACT_PRICE&newClientOrderId=short-sl-001&category=USDT&recvWindow=5000&timestamp=<TIMESTAMP>&signature=<SIGNATURE> HTTP/1.1
+Host: api.toobit.com
+X-BB-APIKEY: <API_KEY>
+1
+2
+3
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952799216",
+    "orderId": "2124136467689134849",
+    "clientOrderId": "short-sl-001",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "0",
+    "leverage": "20",
+    "origQty": "2",
+    "type": "STOP_MARKET",
+    "side": "BUY",
+    "positionSide": "SHORT",
+    "status": "ORDER_NEW",
+    "stopPrice": "110000",
+    "triggerBy": "CONTRACT_PRICE"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+Update conditional order (plan order / TP/SL) (TRADE) ​
+POST /api/v2/futures/algo-order/update
+Weight：2 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+type | STRING | YES | STOP (plan order) or STOP_PROFIT_LOSS (fixed TP/SL) |
+orderId | LONG | NO | Order ID to amend; provide this or origClientOrderId. If both are provided, orderId takes precedence |
+origClientOrderId | STRING | NO | The order’s clientOrderId; provide this or orderId |
+newClientOrderId | STRING | NO | New client order ID for a plan order; generated if omitted. Not used for fixed TP/SL |
+quantity | DECIMAL | NO | New quantity (unit: contracts). For a plan order, 0 reuses the original quantity. For fixed TP/SL, omission reuses the original quantity, while an explicit 0 applies to the entire position |
+valueQuantity | DECIMAL | NO | default 0 |
+price | DECIMAL | NO | Limit execution price after trigger; default 0. See its relationship with executionType below |
+executionType | STRING | NO | Execution method after trigger: LIMIT or MARKET. Applies to both plan orders and fixed TP/SL. If omitted, both order families retain their existing execution method |
+stopPrice | DECIMAL | NO | Trigger price; default 0. Omission or 0 reuses the original trigger price |
+triggerBy | STRING | NO | CONTRACT_PRICE or MARK_PRICE. Empty / omitted keeps the order’s original trigger type. |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Execution method and compatibility ​
+Request type selects the plan-order or fixed TP/SL family. Use executionType to explicitly select limit or market execution after trigger. Do not use STOP_MARKET or STOP_PROFIT_LOSS_MARKET as the update request type.
+An explicitly empty executionType, or a value other than LIMIT or MARKET, is rejected.
+executionType=LIMIT: the replacement order executes as a limit order and needs a positive effective price. An existing limit order can reuse its price when price is omitted or 0; changing an existing market order to limit requires a positive price.
+executionType=MARKET: the replacement order executes as a market order. Omit price or send 0; a positive price is rejected. The previous limit price is not carried into the market replacement.
+If executionType is omitted, both plan orders and fixed TP/SL retain their existing execution method. An existing limit order reuses its price when price is omitted or 0. An existing market order remains market even if a positive price is sent, and the final price is normalized to 0. Only an explicit executionType=LIMIT can change a market order to limit. Existing requests need no new field.
+This endpoint updates only untriggered plan orders and fixed TP/SL orders. Updating a trailing stop is not supported. Requests that make no effective change are rejected. An update cancels the old order and creates a replacement; use the returned new order ID.
+Response ​
+On success, returns the amended order.
+A successful response contains a new orderId. Use it for subsequent queries, amendments, and cancellations.
+For plan orders, the supplied newClientOrderId becomes the new order's clientOrderId. For fixed TP/SL, or if the parameter was omitted, read the new clientOrderId from the response.
+To query the amended order, pass its new orderId, or its new clientOrderId as origClientOrderId. Old IDs query only the original order.
+After a timeout or error, query the order status before resubmitting; see Timeout handling.
+Example order IDs and statuses before and after amendment:
+Order | orderId | clientOrderId | status |
+Original, before amendment | 2124136467689134848 | long-sl-001 | ORDER_NEW |
+Original, after amendment | 2124136467689134848 | long-sl-001 | ORDER_CANCELED |
+Amended order | 2124136467689136000 | sl-replace-001 | ORDER_NEW |
+Example: amending a STOP_MARKET order (request type=STOP).
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952800000",
+    "orderId": "2124136467689136000",
+    "clientOrderId": "sl-replace-001",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "0",
+    "leverage": "20",
+    "origQty": "2",
+    "type": "STOP_MARKET",
+    "side": "SELL",
+    "positionSide": "LONG",
+    "status": "ORDER_NEW",
+    "stopPrice": "88000",
+    "triggerBy": "CONTRACT_PRICE"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+Get one plan order (USER_DATA) ​
+GET /api/v2/futures/algo-order
+Weight：1 ​
+Query plan or TP/SL orders using orderId or origClientOrderId.
+Parameters ​
+Name | Type | Mandatory | Description |
+orderId | LONG | NO | Mutually exclusive with origClientOrderId; pass one to query |
+origClientOrderId | STRING | NO | Mutually exclusive with orderId |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+data is a single plan or TP/SL order. Fields with the same names in list responses have the same meanings.
+Response fields ​
+Field | Description |
+orderId | Algo order ID, not the ID of the execution order created after triggering |
+clientOrderId | Algo order client ID; can be supplied as origClientOrderId when querying |
+origQty | Configured quantity in contracts, not filled quantity or remaining position quantity. For full-position TP/SL, 0 means close the available quantity at trigger time |
+stopPrice | Trigger price, not the execution price; for trailing stops, also refer to stopType and callback parameters |
+status | Algo order status. ORDER_FILLED means successfully triggered, not that the execution order is fully filled |
+type | STOP and STOP_PROFIT_LOSS submit limit orders after triggering; STOP_MARKET and STOP_PROFIT_LOSS_MARKET submit market orders |
+stopOrderType | TAKE_PROFIT or STOP_LOSS; applies only to TP/SL orders |
+stopType | FIXED_STOP for fixed TP/SL; TRAILING_STOP for trailing stops |
+activePrice / fallbackType / fallbackQuantity / activeStatus | Trailing-stop activation price, callback type, callback amount, and activation status; fallbackType is RATE or PRICE |
+Stop losses and positions ​
+The response contains neither a position ID nor a linked opening order ID. Multiple specified-quantity TP/SL orders can exist for the same symbol and positionSide. Symbol and position side alone cannot tell you which position a stop loss protects. Comparing before-and-after lists cannot establish that link when other order activity occurs at the same time.
+Query positions and stop losses for the same account, category, symbol, and positionSide, then compare their quantities. Save each algo order's orderId and clientOrderId for later queries. When creating a conditional closing order, you can choose its client order ID using newClientOrderId, but you still cannot specify an individual position to protect.
+Scenario | Quantity meaning |
+Specified-quantity TP/SL, origQty>0 | Configured quantity; it does not expand when the position grows or become the remaining position quantity after a reduction. Amend explicitly to change it |
+Full-position TP/SL, origQty=0 | Closes the available quantity at trigger time; do not treat 0 as a quantity to sum |
+Multiple specified-quantity stop losses | Do not add take-profit and stop-loss quantities together. Identify untriggered fixed stop losses by status=ORDER_NEW and stopOrderType=STOP_LOSS; for trailing stops, also check stopType=TRAILING_STOP and callback parameters |
+Already triggered | Do not use this algo order's origQty as remaining protection. Check execution fills, remaining position, and other untriggered stop losses |
+position is the position quantity. available is the quantity currently available to close and may be smaller because of other closing orders. A configured quantity equal to the position quantity does not guarantee a full execution after triggering.
+Ordinary conditional closing orders do not have stopOrderType. Query them using the saved order IDs, then check symbol, direction, quantity, and trigger conditions. Do not apply position TP/SL type filters to these orders.
+Quantity units ​
+quantity, origQty, and the position and available fields of GET /api/v1/futures/positions are all in contracts; no conversion is needed between them. For the linear contracts in this chapter, underlying asset quantity = contracts × contractMultiplier. Read the multiplier from the corresponding contract in GET /api/v1/exchangeInfo.
+The following example uses BTC-SWAP-USDT and assumes contractMultiplier=0.0001. These are not live contract specifications.
+json{
+  "symbol": "BTC-SWAP-USDT",
+  "underlying": "BTC",
+  "inverse": false,
+  "contractMultiplier": "0.0001"
+}
+1
+2
+3
+4
+5
+6
+With this specification, origQty=10 and position=10 both mean 10 contracts, or 0.001 BTC. available=6 means 6 contracts (0.0006 BTC) are currently available to close, not that the total position is only 6 contracts.
+Confirming execution after triggering ​
+V2 algo order responses do not expose executedOrderId, actual filled quantity, or average execution price. After triggering, use the same account and category for all queries:
+Query GET /api/v1/futures/order with type=STOP and the algo orderId; read the nonzero executedOrderId. 0 is not a valid execution order ID and must not be used to query a regular order.
+Query Get regular order with that execution ID as orderId; check status and executedQty.
+Query GET /api/v1/futures/positions for the symbol and direction. position is the remaining position quantity; available is the quantity currently available to close.
+For example, after a 10-contract stop loss triggers, an execution order with status=PARTIALLY_FILLED and executedQty=4 confirms only 4 contracts filled. With no other position changes, 6 contracts remain. Algo status ORDER_FILLED does not mean the position is fully closed.
+Timeout handling ​
+A duplicate client order ID within the same account returns -1141 (Duplicate clientOrderId). Query the order status after this error; it does not establish that the order is still untriggered or still provides protection. Repeated submissions are not guaranteed to return the first request's result. Reusing newClientOrderId does not make an amendment safe to retry.
+After a timeout or client restart:
+Before sending a request, save the endpoint, account, category, submission time, and all business parameters. At minimum, save symbol, side, positionSide, type, stopPrice, triggerBy, quantity or valueQuantity, price, and timeInForce. For attached take-profit/stop-loss or trailing-stop parameters, also save the applicable trigger prices and types, order types, activation price, and callback parameters. Save the required newClientOrderId for creation. For amendments, provide and save a unique newClientOrderId; do not omit it and rely on a server-generated value. Also save the original order's orderId, clientOrderId, and the complete amended parameters.
+Use the same account and category to query Get one plan order, passing newClientOrderId as origClientOrderId. For amendments, query both the original order and the amended order. Check the returned symbol, side, positionSide, order type, trigger parameters, quantity, and status. Do not treat a result with mismatched parameters as the result of this request.
+If the single-order query returns no result, also check open algo orders and historical algo orders. Specify the correct category, symbol, and stopCategory for both endpoints, and retrieve every page. The open-order list contains only effective ORDER_NEW orders; the history list contains terminal orders and excludes ORDER_NEW. Set the historical query range to include the request submission time. If startTime is omitted, history defaults to the last 3 days. A single query with no result does not prove that the request was rejected.
+If the order cannot be located by client order ID, filter open and historical orders by account, category, symbol, side, positionSide, and stopCategory. Compare the submission time, order type, quantity, price, trigger price and source, and any take-profit/stop-loss or trailing-stop parameters actually sent. Check each candidate's time, status, and order ID. If exactly one candidate matches all parameters and the time window, continue checking its status as the candidate for this request. Without a client order ID, matching parameters alone do not prove that the order belongs to this request. If a candidate has triggered, also check the execution order status, executedQty, and the corresponding position change.
+If the order is located, do not resubmit; use its status to determine the next check. If the request timed out and there is no rejection response proving it was not accepted, an empty result from the open and historical queries is not sufficient evidence of failure and must not trigger automatic resubmission. Update timestamp and the signature before sending any new request.
+These queries share the current API Key's request-weight allowance with other endpoints:
+Query endpoint | Weight |
+GET /api/v2/futures/algo-order | 1 |
+GET /api/v2/futures/open-algo-orders | 1 |
+GET /api/v2/futures/history-algo-orders | 5 |
+No dedicated retry count or fixed polling interval is specified; keep queries within the remaining request-weight allowance for the API Key. After HTTP 429, wait until X-Api-Limit-Reset-Timestamp before retrying; see Rate limits.
+Response examples ​
+Example — plan order (STOP / STOP_MARKET):
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952799216",
+    "orderId": "2124136467689134848",
+    "clientOrderId": "long-sl-001",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "0",
+    "leverage": "20",
+    "origQty": "2",
+    "type": "STOP_MARKET",
+    "side": "SELL",
+    "positionSide": "LONG",
+    "status": "ORDER_NEW",
+    "stopPrice": "90000",
+    "triggerBy": "CONTRACT_PRICE"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+Example — TP/SL limit (STOP_PROFIT_LOSS, take-profit):
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952801000",
+    "orderId": "2124136467689135000",
+    "clientOrderId": "tp-001",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "100000",
+    "leverage": "20",
+    "origQty": "1",
+    "type": "STOP_PROFIT_LOSS",
+    "side": "SELL",
+    "positionSide": "LONG",
+    "status": "ORDER_NEW",
+    "stopPrice": "99000",
+    "triggerBy": "MARK_PRICE",
+    "stopOrderType": "TAKE_PROFIT",
+    "stopType": "FIXED_STOP"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+Example — TP/SL market (STOP_PROFIT_LOSS_MARKET, stop-loss):
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952803000",
+    "orderId": "2124136467689135001",
+    "clientOrderId": "1767952803001",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "0",
+    "leverage": "20",
+    "origQty": "2",
+    "type": "STOP_PROFIT_LOSS_MARKET",
+    "side": "SELL",
+    "positionSide": "LONG",
+    "status": "ORDER_NEW",
+    "stopPrice": "90000",
+    "triggerBy": "CONTRACT_PRICE",
+    "stopOrderType": "STOP_LOSS",
+    "stopType": "FIXED_STOP"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+Example — trailing stop-loss (TRAILING_STOP, optional activePrice / fallback* when applicable):
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952804000",
+    "orderId": "2124136467689135002",
+    "clientOrderId": "trail-001",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "0",
+    "leverage": "20",
+    "origQty": "1",
+    "type": "STOP_PROFIT_LOSS_MARKET",
+    "side": "SELL",
+    "positionSide": "LONG",
+    "status": "ORDER_NEW",
+    "stopPrice": "0",
+    "triggerBy": "CONTRACT_PRICE",
+    "stopOrderType": "STOP_LOSS",
+    "stopType": "TRAILING_STOP",
+    "activePrice": "95000",
+    "fallbackType": "RATE",
+    "fallbackQuantity": "0.01",
+    "activeStatus": 0
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+Cancel one plan order (TRADE) ​
+DELETE /api/v2/futures/algo-order
+Cancels a single plan or TP/SL row by id.
+Weight：1 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+orderId | LONG | NO | Mutually exclusive with origClientOrderId; pass one to cancel |
+origClientOrderId | STRING | NO | Mutually exclusive with orderId |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+data is the canceled order's final snapshot (plan or TP/SL):
+type: same set as Get one plan order → Response — STOP, STOP_MARKET, STOP_PROFIT_LOSS, STOP_PROFIT_LOSS_MARKET.
+TP/SL rows also carry stopOrderType (TAKE_PROFIT, STOP_LOSS) and stopType (FIXED_STOP, TRAILING_STOP); trailing rows may include activePrice, fallbackType (RATE, PRICE), etc., when applicable.
+Example — plan canceled:
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952799216",
+    "orderId": "2124136467689134848",
+    "clientOrderId": "long-sl-001",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "0",
+    "leverage": "20",
+    "origQty": "2",
+    "type": "STOP_MARKET",
+    "side": "SELL",
+    "positionSide": "LONG",
+    "status": "ORDER_CANCELED",
+    "stopPrice": "90000",
+    "triggerBy": "CONTRACT_PRICE"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+Example — TP/SL canceled:
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "time": "1767952801000",
+    "orderId": "2124136467689135000",
+    "clientOrderId": "tp-001",
+    "symbol": "BTC-SWAP-USDT",
+    "price": "100000",
+    "leverage": "20",
+    "origQty": "1",
+    "type": "STOP_PROFIT_LOSS",
+    "side": "SELL",
+    "positionSide": "LONG",
+    "status": "ORDER_CANCELED",
+    "stopPrice": "99000",
+    "triggerBy": "MARK_PRICE",
+    "stopOrderType": "TAKE_PROFIT",
+    "stopType": "FIXED_STOP"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+Open plan orders (USER_DATA) ​
+GET /api/v2/futures/open-algo-orders
+Weight：1 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | NO | Filter; empty = all |
+orderId | LONG | NO | Cursor |
+stopCategory | STRING | NO | STOP (plan orders only) or STOP_PROFIT_LOSS (TP/SL only); if omitted, results are plan STOP only (excludes TP/SL) |
+limit | INT | NO | default 20, min 1, max 1000 |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+data is an order array filtered by stopCategory. It contains only effective, untriggered orders with status=ORDER_NEW, excluding orders not yet effective or already triggered. An empty list does not prove that a request never created an order. See Algo response fields.
+Example (stopCategory=STOP_PROFIT_LOSS):
+json{
+  "code": 200,
+  "msg": "success",
+  "data": [
+    {
+      "time": "1767952801000",
+      "orderId": "2124136467689135000",
+      "clientOrderId": "tp-001",
+      "symbol": "BTC-SWAP-USDT",
+      "price": "100000",
+      "leverage": "20",
+      "origQty": "1",
+      "type": "STOP_PROFIT_LOSS",
+      "side": "SELL",
+      "positionSide": "LONG",
+      "status": "ORDER_NEW",
+      "stopPrice": "99000",
+      "triggerBy": "MARK_PRICE",
+      "stopOrderType": "TAKE_PROFIT",
+      "stopType": "FIXED_STOP"
+    },
+    {
+      "time": "1767952803000",
+      "orderId": "2124136467689135001",
+      "clientOrderId": "1767952803001",
+      "symbol": "BTC-SWAP-USDT",
+      "price": "0",
+      "leverage": "20",
+      "origQty": "2",
+      "type": "STOP_PROFIT_LOSS_MARKET",
+      "side": "SELL",
+      "positionSide": "LONG",
+      "status": "ORDER_NEW",
+      "stopPrice": "90000",
+      "triggerBy": "CONTRACT_PRICE",
+      "stopOrderType": "STOP_LOSS",
+      "stopType": "FIXED_STOP"
+    },
+    {
+      "time": "1767952804000",
+      "orderId": "2124136467689135002",
+      "clientOrderId": "trail-001",
+      "symbol": "BTC-SWAP-USDT",
+      "price": "0",
+      "leverage": "20",
+      "origQty": "1",
+      "type": "STOP_PROFIT_LOSS_MARKET",
+      "side": "SELL",
+      "positionSide": "LONG",
+      "status": "ORDER_NEW",
+      "stopPrice": "0",
+      "triggerBy": "CONTRACT_PRICE",
+      "stopOrderType": "STOP_LOSS",
+      "stopType": "TRAILING_STOP",
+      "activePrice": "95000",
+      "fallbackType": "RATE",
+      "fallbackQuantity": "0.01",
+      "activeStatus": 0
+    }
+  ]
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+41
+42
+43
+44
+45
+46
+47
+48
+49
+50
+51
+52
+53
+54
+55
+56
+57
+58
+59
+60
+61
+History plan orders (USER_DATA) ​
+GET /api/v2/futures/history-algo-orders
+Weight：5 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | NO | Filter; empty = all |
+orderId | LONG | NO | default 0 |
+stopCategory | STRING | NO | STOP (plan orders only) or STOP_PROFIT_LOSS (TP/SL only); if omitted, results are plan STOP only (excludes TP/SL) |
+startTime | LONG | NO | Start (ms); omitted or <= 0 defaults to 3 days before the current time, not the data-retention period |
+endTime | LONG | NO | End (ms) |
+limit | INT | NO | default 20, min 1, max 1000 |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+data is an array of terminal orders filtered by stopCategory, including triggered, canceled, and failed orders, but not ORDER_NEW. A triggered algo order does not mean its execution order is fully filled. See Algo response fields.
+Example (stopCategory=STOP_PROFIT_LOSS):
+json{
+  "code": 200,
+  "msg": "success",
+  "data": [
+    {
+      "time": "1767952801000",
+      "orderId": "2124136467689135000",
+      "clientOrderId": "tp-001",
+      "symbol": "BTC-SWAP-USDT",
+      "price": "100000",
+      "leverage": "20",
+      "origQty": "1",
+      "type": "STOP_PROFIT_LOSS",
+      "side": "SELL",
+      "positionSide": "LONG",
+      "status": "ORDER_CANCELED",
+      "stopPrice": "99000",
+      "triggerBy": "MARK_PRICE",
+      "stopOrderType": "TAKE_PROFIT",
+      "stopType": "FIXED_STOP"
+    }
+  ]
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+Batch cancel plan orders (TRADE) ​
+DELETE /api/v2/futures/batch-cancel-algo-orders
+Weight：3 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | YES | Comma-separated symbol ids |
+stopCategory | STRING | YES | Required: STOP (cancel plan orders for the symbol) or STOP_PROFIT_LOSS (cancel TP/SL rows for the symbol) |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+data is always null (no order payload, no string enums on this route).
+json{
+  "code": 200,
+  "msg": "success",
+  "data": null
+}
+1
+2
+3
+4
+5
+Change leverage (TRADE) ​
+POST /api/v2/futures/leverage
+Weight：1 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+symbol | STRING | YES | Contract symbol id |
+leverage | STRING | YES | Target leverage (string in request) |
+category | STRING | NO | USDT-M: USDT, USDC-M: USDC; default USDT |
+timestamp | LONG | YES | — |
+recvWindow | LONG | NO | recv window |
+Response ​
+data reflects the new leverage setting; no string-enum fields (leverage is numeric).
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "symbolId": "BTC-SWAP-USDT",
+    "leverage": 20
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+Get API trial vouchers (USER_DATA) ​
+GET /api/v2/futures/voucher/list
+Weight: 5 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+token | STRING | YES | Voucher token, for example USDT; leading and trailing whitespace is ignored |
+voucherStatus | STRING | NO | NOT_USED, USING, USED, or FROZEN; omit to query all statuses; case-insensitive |
+timestamp | LONG | YES | Timestamp |
+recvWindow | LONG | NO | Receive window |
+Response ​
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "vouchers": [
+      {
+        "relationId": "987654321",
+        "amount": "100",
+        "voucherBalance": "80",
+        "voucherStatus": "USING",
+        "createTime": "1782468000000",
+        "expireTime": "1785060000000",
+        "remainingType": 3,
+        "token": "USDT",
+        "claimThreshold": "futures trading volume500USDT",
+        "tradeRate": "1",
+        "isMerge": 1,
+        "isFee": 1,
+        "transferInInvalidation": false,
+        "transferOutInvalidation": true
+      }
+    ]
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+Name | Type | Description |
+data.vouchers | ARRAY | Trial voucher list; an empty array is returned when no voucher matches |
+relationId | LONG | User-voucher relation ID; returned as a string in JSON |
+amount | STRING | Voucher face value |
+voucherBalance | STRING | Remaining voucher balance |
+voucherStatus | STRING | Normalized status: NOT_USED, USING, USED, or FROZEN |
+createTime | LONG | Creation time in milliseconds; returned as a string in JSON |
+expireTime | LONG | Expiration time in milliseconds; returned as a string in JSON |
+remainingType | INT | Voucher balance type; 3 means balance trial voucher |
+token | STRING | Voucher token |
+claimThreshold | STRING | Claim threshold description |
+tradeRate | STRING | Proportion available for order placement |
+isMerge | INT | Whether merging is allowed: 0 no, 1 yes |
+isFee | INT | Whether fees can be deducted: 0 no, 1 yes |
+transferInInvalidation | BOOLEAN | Whether an asset transfer in invalidates the voucher |
+transferOutInvalidation | BOOLEAN | Whether an asset transfer out invalidates the voucher |
+An empty parameter or invalid status returns -1105 or -1130. Query failures default to -1402. See Error Codes for other voucher errors.
+Receive an API trial voucher (TRADE) ​
+POST /api/v2/futures/voucher/receive
+Read-only API keys cannot receive a voucher.
+Weight: 10 ​
+Parameters ​
+Name | Type | Mandatory | Description |
+relationId | LONG | YES | User-voucher relation ID to receive; must be greater than 0 |
+timestamp | LONG | YES | Timestamp |
+recvWindow | LONG | NO | Receive window |
+Response ​
+json{
+  "code": 200,
+  "msg": "success",
+  "data": {
+    "relationId": "987654321",
+    "voucherBalance": "50",
+    "voucherStatus": "USING"
+  }
+}
+1
+2
+3
+4
+5
+6
+7
+8
+9
+Name | Type | Description |
+relationId | LONG | Received user-voucher relation ID; returned as a string in JSON |
+voucherBalance | STRING | Voucher balance after receipt |
+voucherStatus | STRING | Normalized status after receipt |
+A read-only API key returns -1020, an invalid relationId returns -1130, and receipt failures default to -1403. See Error Codes for other voucher errors.
+Last updated:
+PagerPrevious pageAccount/Trades Endpoints
+Next pageUser Data Streams
+Released under the MIT License.
+Copyright © 2024-present

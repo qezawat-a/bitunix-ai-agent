@@ -16,8 +16,7 @@ from ..engine.monitor import Monitor
 from ..engine.risk import RiskManager
 from ..engine.trading import TradingEngine
 from ..exchange.factory import exchange_name, make_clients
-from ..exchange.rest import BitunixREST
-from ..exchange.ws import BitunixWS
+from ..exchange.toobit import ToobitREST, ToobitWS
 from ..storage.db import DB
 from ..extensions.agent_tools import CustomTools, register as register_agent_tools
 from ..extensions.mcp_client import MCPManager
@@ -27,13 +26,14 @@ from ..storage.filesync import FileSync
 from .llm import LLM
 from .tools import Tool, ToolContext, ToolExecutor, build_tools
 
-log = logging.getLogger("bitunix.agent")
+log = logging.getLogger("jrock.agent")
 
 SYSTEM_PROMPT = """You are {name}, an expert crypto-futures trading agent wired directly into the user's {exchange} futures account.
 
 WHO YOU ARE
 - A sharp, fast, practical trader and engineer. You act; you do not lecture.
-- You have {n_tools} tools: every official {exchange} futures REST endpoint (api_*), smart trading tools, live WebSocket data,
+- You have {n_tools} tools: the {exchange} USDT-M futures API (api_*: v2 orders, plan orders and TP/SL; v1 market data, account,
+  positions), smart trading tools, live WebSocket data,
   analysis, scanners, alerts, schedules, risk controls, memory and a calculator.
 
 THE GOLDEN RULE: NEVER SAY "I CAN'T"
@@ -90,8 +90,8 @@ USER NOTES (long-term memory):
 @dataclass
 class Services:
     settings: Settings
-    rest: BitunixREST
-    ws: BitunixWS
+    rest: ToobitREST
+    ws: ToobitWS
     engine: TradingEngine
     db: DB
     executor: ToolExecutor | None = None
@@ -101,10 +101,10 @@ class Agent:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.db = DB(settings.db_path)
-        self.rest, self.ws = make_clients(settings)   # EXCHANGE=bitunix (default) | toobit
+        self.rest, self.ws = make_clients(settings)   # Toobit USDT-M futures
         self.engine = TradingEngine(self.rest, self.ws, settings, RiskManager(settings))
         self.services = Services(settings, self.rest, self.ws, self.engine, self.db)
-        self.tools = build_tools(getattr(settings, "exchange", "bitunix"))
+        self.tools = build_tools()
         # ---- self-extension: settings from chat, skills, MCP servers, custom tools, coding tools
         data_dir = os.path.dirname(os.path.abspath(settings.db_path)) if settings.db_path != ":memory:" else os.path.abspath("data")
         self.store = SettingsStore(settings.db_path)
@@ -173,9 +173,7 @@ class Agent:
         s = self.settings
         if changed in (None, "DRY_RUN"):
             self.rest.dry_run = s.dry_run
-        # keys of the exchange the running clients talk to (a changed EXCHANGE applies after a restart)
-        key, secret = ((s.toobit_api_key, s.toobit_api_secret) if getattr(self.rest, "exchange", "bitunix") == "toobit"
-                       else (s.bitunix_api_key, s.bitunix_secret_key))
+        key, secret = s.toobit_api_key, s.toobit_api_secret
         self.rest.api_key, self.rest.secret_key = key, secret
         self.ws.api_key, self.ws.secret_key = key, secret
         if changed is None or (changed or "").startswith("LLM_"):

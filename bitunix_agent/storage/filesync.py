@@ -12,7 +12,7 @@ import time
 
 from .backend import connect, pg_active
 
-log = logging.getLogger("bitunix.filesync")
+log = logging.getLogger("jrock.filesync")
 
 SYNCED = ("skills", "custom_tools", "mcp.json")  # inside the data folder
 MAX_BYTES = 2_000_000

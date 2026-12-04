@@ -1,19 +1,22 @@
-# Bitunix AI Futures Agent
+# J-Rock: AI Toobit Futures Agent
 
-An AI trading agent wired into your Bitunix futures account. Talk to it on **Telegram**, **Slack**, the **terminal**, or from your own **Android app** over HTTP/WebSocket.
+An AI trading agent wired into your **Toobit USDT-M perpetual futures** account. Talk to it on **Telegram**, **Slack**, the
+**terminal**, from your own **Android app** over HTTP/WebSocket, from any **OpenAI-compatible app**, or through its **MCP server**.
 
-Built straight from the official Bitunix futures docs (snapshot of all 50 pages in `docs_snapshot/`):
+Built on the official Toobit API docs (https://api-docs.toobit.com):
 
 | Area | Covered |
 |---|---|
-| REST endpoints | **35 / 35** (TP/SL 7, Account 7, Market 7, Position 3, Trade 11) |
-| Request params | every one, with type, requirement, enums and conditional rules |
-| Response fields | every one (documented in the spec, normalized where the live API differs) |
-| WebSocket | ping, login, subscribe, unsubscribe + all 10 channels (depth, tickers, ticker, price, kline ×30, trade, balance, position, order, tpsl) |
-| Error codes | all 79, each with a fix hint the agent uses to correct itself |
-| Changelog | 2026-10-27 kline `startTime` removal, 2026-10-15 `MARK_PRICE` klines, 2026-10-08 open-time semantics, 2026-06-15 WS 5 msg/s limit |
+| Orders | **API v2** `/api/v2/futures/*`: new / batch (JSON body) / update / cancel / query orders, open + history orders, user trades |
+| Plan orders | **v2** `algo-order` `STOP` / `STOP_MARKET`: place, list, update, cancel |
+| TP/SL | create with v1 `position/trading-stop` (the v2 docs say there is no v2 creation endpoint); list / update (incl. switch to LIMIT) / cancel on **v2** algo orders |
+| Leverage | **v2** `POST /api/v2/futures/leverage` |
+| v1 only (no v2 equivalent) | market data (`/quote/v1/*`, exchangeInfo, funding, risk limits, time), balance, positions, history positions, leverage/margin query, margin type, position margin, commission rate, flash close, listenKey |
+| WebSocket | public ticker / tickers / mark price / trade / depth / kline, private balance / position / order / TP-SL (user data stream) |
+| Error codes | the full official USDT-M table, each with a fix hint the agent uses to correct itself |
 
-`PARAMETERS.md` lists every endpoint, parameter, enum, rule, response field and push field. `tests/test_spec_vs_docs.py` fails if a single one is missing or differs from the docs.
+The package directory is still called `bitunix_agent` (and `python -m bitunix_agent` still starts it): renaming it would
+break existing Railway/Docker/Termux start commands and the self-update restart, so it was kept. There is no Bitunix code left.
 
 ## Quick start
 
@@ -21,7 +24,7 @@ Built straight from the official Bitunix futures docs (snapshot of all 50 pages 
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
 cp .env.example .env                                    # fill in keys
-pytest                                                  # 111 tests, offline + live public API
+pytest                                                  # offline mocks + live public Toobit API
 python -m bitunix_agent --check                         # verifies keys, signature, permissions
 python -m bitunix_agent --cli                           # chat in the terminal
 python -m bitunix_agent                                 # Telegram + Slack + HTTP API together
@@ -31,7 +34,7 @@ Docker: `docker compose up -d --build`
 
 **Android / Termux:** `bash install_termux.sh`. Every dependency is pure Python (Starlette instead of FastAPI, plain-HTTP LLM calls), so nothing needs Rust or a C compiler. Slack is optional (`requirements-slack.txt`). Run with `termux-wake-lock` so Android doesn't kill it.
 
-**Start with `DRY_RUN=true`.** Every order is validated and built exactly as it would be sent, but nothing reaches Bitunix. Say "turn dry run off" (or set `DRY_RUN=false`) when you are happy.
+**Start with `DRY_RUN=true`.** Every order is validated and built exactly as it would be sent, but nothing reaches Toobit. Say "turn dry run off" (or set `DRY_RUN=false`) when you are happy.
 
 ## What you can say
 
@@ -51,12 +54,13 @@ Docker: `docker compose up -d --build`
 ```
 chat (Telegram/Slack/Android/CLI)
    └─ Agent (LLM tool loop, memory per chat, "never say I can't" policy)
-        ├─ 35 api_* tools  ← generated from the official spec (every parameter + enum)
+        ├─ api_* tools     ← one per Toobit call (exchange/toobit/tool_spec.py), each naming its v2/v1 endpoint
         ├─ smart tools     ← open/close/TP-SL/trailing/ladder/sizing/analysis/scanners/alerts/schedules
         ├─ ToolExecutor    ← confirmations, journal, error → hint → retry
-        └─ TradingEngine   ← HEDGE vs ONE_WAY, rounding, leverage, chunking, TP/SL checks, risk rails
-             ├─ BitunixREST  (validation → exact signing → rate limits → safe retries → normalization)
-             └─ BitunixWS    (login, ping, 5 msg/s throttle, 300-channel sharding, reconnect, live state)
+        └─ TradingEngine   ← HEDGE only, rounding, leverage, chunking, TP/SL checks, risk rails
+             ├─ ToobitREST   (symbols, base coin ↔ contracts, HMAC signing incl. v2 JSON bodies, clock sync,
+             │                weight + order rate limits, 429 back-off, safe retries, DRY_RUN)
+             └─ ToobitWS     (public streams, listenKey user stream with keepalive, reconnect, live state)
 ```
 
 ### Never "I can't"
@@ -69,59 +73,37 @@ Every failure comes back to the model as a structured error with the official me
 - Telegram/Slack allow lists by user id; HTTP API protected by a bearer token.
 - POST requests are never blindly re-sent after a network error; every order carries a clientId so state can be checked.
 
-## Doc vs live-API differences handled for you
-Verified against the live API on 2026-11-26:
-- `get_funding_rate` returns an object (doc example shows a list) and the rate in **percent** units; history returns plain fractions.
-- `get_kline` returns newest-first with string times → normalized to oldest-first integer ms.
-- `defaultMarginMode` comes back as `"1"`/`"2"`.
-- TP/SL stop types: table says `MARK_PRICE`/`LAST_PRICE`, some examples say `MARK`/`LAST` → both accepted, full names sent.
-- `cancel_orders` table lists `orderId/clientId` at top level; they belong inside `orderList` items.
-- `cancel_all_orders` returns `orderId` while the table says `id` → both keys provided.
-- WS `unsubscribe` example uses `channel`, table uses `ch` → both sent.
-- HEDGE close follows the official table (close long = `BUY`+`CLOSE`+`positionId`); ONE_WAY close uses the opposite side + `reduceOnly`. If Bitunix rejects the shape with a parameter error, the engine retries with the other documented form (a rejected request executes nothing).
-
-## Toobit (EXCHANGE=toobit)
-
-J-Rock can trade **Toobit USDT-M perpetual futures** instead of Bitunix. Bitunix stays the default and behaves exactly as before.
+## Toobit settings
 
 | Setting | Value |
 |---|---|
-| `EXCHANGE` | `toobit` (default `bitunix`). Restart after changing it. |
 | `TOOBIT_API_KEY` | Toobit API key (toobit.com > API Management, enable futures trading) |
 | `TOOBIT_API_SECRET` | Toobit API secret |
-| `TOOBIT_TPSL_STOP_TYPE` | optional: `LAST_PRICE` (default) or `MARK_PRICE`, the TP/SL trigger used when a request names none |
+| `TOOBIT_TPSL_STOP_TYPE` | optional: `LAST_PRICE` (default, Toobit `CONTRACT_PRICE`) or `MARK_PRICE`, the TP/SL trigger used when a request names none |
 | `TOOBIT_RECV_WINDOW` | optional: signed-request window in ms (default 5000, max 60000) |
-| `TOOBIT_PROXY` | optional: proxy for Toobit (same rules as `BITUNIX_PROXY`) |
+| `TOOBIT_PROXY` | optional: proxy for Toobit (never J-Rock's own port; `direct` ignores `HTTPS_PROXY`) |
 | `TOOBIT_REST_URL` / `TOOBIT_WS_URL` | optional: default `https://api.toobit.com` / `wss://stream.toobit.com` |
 | `TOOBIT_LISTENKEY_KEEPALIVE_MIN` | optional: user-stream keepalive (default 30 min; Toobit expires the key after 60) |
 
-Set them in `.env`, as Railway variables, or from chat (`set EXCHANGE toobit`, `set TOOBIT_API_KEY ...`, then `restart`).
-Start with `DRY_RUN=true`.
+Set them in `.env`, as Railway variables, or from chat (`set TOOBIT_API_KEY ...`, then `restart`). Start with `DRY_RUN=true`.
 
-How it works: `bitunix_agent/exchange/toobit/` is a REST + WebSocket client with the same methods and data shapes as the
-Bitunix client, so every smart tool works unchanged. You keep writing `BTCUSDT` and sizes in the base coin; the client maps
-`BTCUSDT` to `BTC-SWAP-USDT`, converts base coin to Toobit contracts (`contractMultiplier`, floored to `minTradePrecision`),
-uses the hedge sides `BUY_OPEN/SELL_OPEN/BUY_CLOSE/SELL_CLOSE`, signs with HMAC-SHA256 (`timestamp` + `recvWindow`, clock
-synced with `/api/v1/time`) and respects Toobit's rate limits (3000 weight/min, 60 orders/2 s, back-off on HTTP 429).
+How it works: you keep writing `BTCUSDT` and sizes in the base coin; the client maps `BTCUSDT` to `BTC-SWAP-USDT`, converts
+base coin to Toobit contracts (`contractMultiplier`, floored to `minTradePrecision`), uses v2 `side` BUY/SELL +
+`positionSide` LONG/SHORT (open long BUY+LONG, close long SELL+LONG, open short SELL+SHORT, close short BUY+SHORT), signs with
+HMAC-SHA256 (`timestamp` + `recvWindow`, clock synced with `/api/v1/time`; v2 JSON bodies are compact and signed byte-for-byte
+after the query string) and respects Toobit's rate limits (3000 weight/min, 60 orders/2 s, back-off on HTTP 429).
 Toobit has no position ids, so a position is named `BTCUSDT:LONG` / `BTCUSDT:SHORT`.
 
-Differences from Bitunix you should know:
+What to know:
 - TP/SL trigger on the **last price** by default (Toobit `CONTRACT_PRICE`); `MARK_PRICE` is available.
-- Toobit TP and SL are separate orders. Position TP/SL use `POST /api/v1/futures/position/trading-stop`; an existing TP or
-  SL is amended (never duplicated). Partial TP/SL (ladders) are market-trigger only: Toobit's trading-stop has no limit price.
-- `funding rate` is shown in percent units like on Bitunix (Toobit returns a fraction; the raw value is `fundingRateFraction`).
+- Toobit TP and SL are separate orders. An existing whole-position TP or SL is amended on v2 (`algo-order/update`, which
+  replaces the order: it gets a new orderId), never duplicated. Partial TP/SL (ladders) are created market-trigger only
+  (trading-stop has no limit price); `modify_tpsl_order` can switch one to LIMIT afterwards.
+- Attached TP/SL go on opening orders only (Toobit creates none for closing orders).
+- `funding rate` is shown in percent units (Toobit returns a fraction; the raw value is `fundingRateFraction`).
 - Closed-position history has no per-position funding (reported as 0); fees = open fee + close fee.
 - No mark-price kline WebSocket on Toobit (REST mark klines work); kline intervals are Toobit's (no `3d`).
-- USDT-margined contracts only.
-
-## When Bitunix updates the docs
-```bash
-python tools/fetch_docs.py     # re-download all 50 pages
-python tools/gen_spec.py       # rebuild spec + typed methods
-python tools/gen_parameters_md.py
-pytest                         # tells you exactly which field changed
-```
-New endpoints are reachable immediately through the `raw_request` tool.
+- USDT-margined contracts only. New Toobit endpoints are reachable at once through the `raw_request` tool.
 
 ## Interfaces
 
@@ -144,17 +126,14 @@ Endpoints: `GET /v1/models`, `POST /v1/chat/completions`. J-Rock keeps its own m
 
 ## Files
 ```
-bitunix_agent/
-  exchange/   spec_generated.py (from docs) · endpoints_generated.py (35 typed methods) · rest.py · ws.py · ws_spec.py
-              signing.py · validation.py · errors.py · constants.py · symbols.py · rate_limit.py · factory.py (EXCHANGE)
-              toobit/  rest.py · ws.py · signing.py · symbols.py (Toobit USDT-M client, Bitunix-shaped)
+bitunix_agent/            (package name kept, see above)
+  exchange/   errors.py (Toobit error table) · symbols.py (rules cache, rounding) · factory.py
+              toobit/  rest.py (v2 + v1) · ws.py · signing.py · symbols.py · tool_spec.py (api_* tool schemas)
   engine/     trading.py · risk.py · indicators.py · monitor.py
   agent/      core.py · tools.py · llm.py
-  interfaces/ telegram_bot.py · slack_bot.py · http_api.py
-  storage/    db.py
-docs_snapshot/  official pages as text + parsed tables
-tools/          fetch_docs.py · gen_spec.py · gen_parameters_md.py
-tests/          spec-vs-docs, signing, every endpoint request, validation, engine, agent loop, LLM adapters, HTTP API, live public
+  interfaces/ telegram_bot.py · slack_bot.py · http_api.py · mcp_http.py
+  storage/    db.py · backend.py · filesync.py
+tests/          Toobit client (mocked v2/v1 HTTP), engine, agent loop, LLM adapters, HTTP API, MCP, live public Toobit
 ```
 
 Trading futures with leverage can lose more than you expect quickly. The analysis tools give opinions from data, not guarantees.
@@ -167,7 +146,7 @@ Talk to it in Telegram or Slack:
 | You say | It does |
 |---|---|
 | `set LLM_PROVIDER=deepseek` then `set LLM_API_KEY=sk-...` | sets its brain (works even before it has an LLM) |
-| `set BITUNIX_API_KEY=...`, `set DRY_RUN=false`, `settings`, `restart` | any setting, stored in data/agent.db |
+| `set TOOBIT_API_KEY=...`, `set DRY_RUN=false`, `settings`, `restart` | any setting, stored in data/agent.db |
 | "learn this skill: ..." / "install the skill at <url>" | saves a markdown skill, follows it when relevant |
 | "add the MCP server https://host/mcp with token X" / "add MCP: npx -y @modelcontextprotocol/server-filesystem /sdcard" | connects it, its tools become J-Rock's tools |
 | "make a tool that ..." | writes a Python tool, loads it, tests it |
@@ -184,7 +163,7 @@ survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (
 | Variable | Needed | What to put |
 |---|---|---|
 | `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL` (+ `LLM_BASE_URL` for `custom`) | yes | the brain |
-| `BITUNIX_API_KEY`, `BITUNIX_SECRET_KEY` | for trading | Bitunix API keys (Futures permission) |
+| `TOOBIT_API_KEY`, `TOOBIT_API_SECRET` | for trading | Toobit API keys (futures trading permission) |
 | `DRY_RUN` | yes | `true` = simulate, `false` = real orders |
 | `TELEGRAM_BOT_TOKEN` | for Telegram | from @BotFather. Only ONE copy of the bot may run (stop Termux if Railway runs it) |
 | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | for Slack | `xoxb-...` and `xapp-...` |
@@ -192,7 +171,7 @@ survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (
 | `API_HOST` | no | leave empty or `0.0.0.0`, never your domain |
 | `DATABASE_URL` | recommended | Neon/Postgres URL: memory, settings, skills and MCP survive redeploys |
 | `GITHUB_TOKEN` | for self-coding | classic token with `repo` scope, so J-Rock can push its own fixes |
-| `TELEGRAM_PROXY`, `SLACK_PROXY`, `BITUNIX_PROXY`, `TELEGRAM_API_URL` | no | leave empty on Railway (they're for Iran/Termux) |
+| `TELEGRAM_PROXY`, `SLACK_PROXY`, `TOOBIT_PROXY`, `TELEGRAM_API_URL` | no | leave empty on Railway (they're for Iran/Termux) |
 
 Domain: Railway > Settings > Networking > Custom domain, target port `8080`. Check `https://your-domain/health`:
 it shows the WebSocket state, whether keys are set and which database is in use (`db.backend`).

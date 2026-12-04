@@ -10,7 +10,7 @@ from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-log = logging.getLogger("bitunix.telegram")
+log = logging.getLogger("jrock.telegram")
 
 HELP = ("Talk to me in plain language, e.g.\n"
         "• long BTC 100 USDT margin 10x, SL 2%, TP 4%\n"

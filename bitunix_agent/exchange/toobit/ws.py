@@ -1,11 +1,11 @@
-"""WebSocket client for Toobit USDT-M futures, with the same surface and live-state shapes as BitunixWS.
+"""WebSocket client for Toobit USDT-M futures, with the live-state surface J-Rock's engine and monitor use.
 
 Public: wss://stream.toobit.com/quote/ws/v1, {"symbol": "BTC-SWAP-USDT", "topic": ..., "event": "sub"}, ping {"ping": ms}.
 J-Rock channel names map to Toobit topics:
   ticker -> realtimes, tickers -> wholeRealTime, price -> markPrice, trade -> trade,
   depth_book1/5/15/depth_books -> depth (partial book snapshot), kline (market) -> kline_<interval>.
 Private: listenKey from POST /api/v1/listenKey, stream wss://stream.toobit.com/api/v1/ws/<listenKey>, kept alive with
-PUT /api/v1/listenKey (and on every listenKeyWillExpire push). Events are normalized to the Bitunix shapes Monitor
+PUT /api/v1/listenKey (and on every listenKeyWillExpire push). Events are normalized to the J-Rock shapes Monitor
 formats (order / position / tpsl / balance), with quantities converted from contracts to base coin.
 """
 from __future__ import annotations
@@ -196,7 +196,7 @@ class ToobitWS:
         sym = normalize_symbol(symbol)
         ch = kline_channel(interval)
         c = self._conn()
-        for (s, other) in list(c.subs):   # one kline interval per symbol, like the Bitunix client
+        for (s, other) in list(c.subs):   # one kline interval per symbol, one live candle stream per symbol
             if s == sym and other.startswith("market_kline_") and other != ch:
                 await self.unsubscribe(s, other)
         key = (sym, ch)

@@ -26,13 +26,14 @@ from starlette.responses import JSONResponse, Response
 
 from ..agent.tools import ToolContext
 
-log = logging.getLogger("bitunix.mcp")
+log = logging.getLogger("jrock.mcp")
 
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "bitunix-j-rock", "title": "J-Rock Bitunix futures", "version": "1.0.0"}
+SERVER_INFO = {"name": "toobit-j-rock", "title": "J-Rock Toobit futures", "version": "2.0.0"}
 INSTRUCTIONS = (
-    "Bitunix futures (HEDGE mode). api_* tools are the official REST endpoints 1:1 (parameters exactly as the "
-    "Bitunix docs). live_* tools read the WebSocket channels. Trading tools may return PENDING_CONFIRMATION: "
+    "Toobit USDT-M futures (HEDGE mode). api_* tools call the Toobit API (v2 orders, plan orders and TP/SL; v1 market "
+    "data, account and positions) with J-Rock conventions: symbol BTCUSDT, qty in base coin, positionId BTCUSDT:LONG. "
+    "live_* tools read the WebSocket channels. Trading tools may return PENDING_CONFIRMATION: "
     "show the user the summary, and after their yes call confirm_action with the confirmation_id."
 )
 

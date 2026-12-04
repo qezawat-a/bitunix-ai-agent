@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-log = logging.getLogger("bitunix.llm")
+log = logging.getLogger("jrock.llm")
 
 PROVIDERS = {
     "openai": {"base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
@@ -320,7 +320,7 @@ class _HttpOpenAI:
         url = llm.base_url if llm.base_url.endswith("/chat/completions") else llm.base_url + "/chat/completions"
         headers = {"Authorization": f"Bearer {llm.api_key}", "Content-Type": "application/json"}
         if llm.provider == "openrouter":
-            headers.update({"HTTP-Referer": "https://github.com/bitunix-ai-agent", "X-Title": "Bitunix AI Agent"})
+            headers.update({"HTTP-Referer": "https://github.com/qezawat-a/bitunix-ai-agent", "X-Title": "J-Rock Toobit Agent"})
         kw.setdefault("stream", False)
         d = await llm._post(url, headers, kw)
         for ch in d.get("choices", []):

@@ -1,4 +1,5 @@
-"""Toobit client: signing, symbol mapping, order parameters, positions parsing, TP/SL, transport. All HTTP is mocked."""
+"""Toobit client (API v2 orders/algo orders, v1 where v2 has none): signing, symbol mapping, order parameters, positions,
+TP/SL, plan orders, transport. All HTTP is mocked."""
 from __future__ import annotations
 
 import hashlib
@@ -10,7 +11,7 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 import pytest
 
-from bitunix_agent.exchange.errors import BitunixAPIError, ValidationError
+from bitunix_agent.exchange.errors import ExchangeAPIError, ValidationError
 from bitunix_agent.exchange.toobit import ToobitREST, ToobitWS, from_toobit, to_toobit
 from bitunix_agent.exchange.toobit.rest import ToobitAPIError, _parse_pid
 from bitunix_agent.exchange.toobit.signing import build_query, sign
@@ -37,7 +38,7 @@ class Router:
                        ("GET", "/api/v1/exchangeInfo"): EXCHANGE_INFO, **(routes or {})}
         self.calls: list[httpx.Request] = []
 
-    def __call__(self, request: httpx.Request) -> httpx.Response:
+    def __call__(self, request: httpx.Request) -> httpx.Response:  # noqa: D401
         self.calls.append(request)
         h = self.routes.get((request.method, request.url.path))
         if h is None:
@@ -95,17 +96,34 @@ async def test_signed_request_on_the_wire():
     await c.close()
 
 
+def v2(data):
+    """A v2 success answer."""
+    return {"code": 200, "msg": "success", "data": data}
+
+
+def jbody(req: httpx.Request) -> dict | list:
+    return json.loads(req.content)
+
+
 async def test_batch_json_body_is_signed_after_the_query():
-    r = Router({("POST", "/api/v1/futures/batchOrders"): {"code": 200, "result": [{"code": 200, "order": {"orderId": "1", "clientOrderId": "a"}}]}})
+    r = Router({("POST", "/api/v2/futures/batch-orders"): v2([{"code": 200, "order": {"orderId": "1", "clientOrderId": "a"}},
+                                                              {"code": -2011, "order": None}])})
     c = client(r)
     res = await c.batch_order("BTCUSDT", [{"qty": "0.01", "price": "50000", "side": "BUY", "tradeSide": "OPEN", "orderType": "LIMIT",
-                                           "effect": "GTC", "clientId": "a"}])
-    req = r.find("POST", "/api/v1/futures/batchOrders")[0]
+                                           "effect": "GTC", "clientId": "a"},
+                                          {"qty": "0.02", "side": "SELL", "tradeSide": "OPEN", "clientId": "b"}])
+    req = r.find("POST", "/api/v2/futures/batch-orders")[0]
     q, sig = urlsplit(str(req.url)).query.rsplit("&signature=", 1)
     assert sig == hmac.new(SECRET.encode(), (q + req.content.decode()).encode(), hashlib.sha256).hexdigest()
-    items = json.loads(req.content)
-    assert items[0]["symbol"] == "BTC-SWAP-USDT" and items[0]["quantity"] == "10" and items[0]["side"] == "BUY_OPEN"
+    assert b"\n" not in req.content and b": " not in req.content and req.headers["Content-Type"] == "application/json"
+    assert set(qp(req)) == {"timestamp", "recvWindow", "signature"}   # business fields only in the JSON body
+    items = jbody(req)
+    assert items[0] == {"symbol": "BTC-SWAP-USDT", "side": "BUY", "positionSide": "LONG", "type": "LIMIT", "quantity": "10",
+                        "price": "50000", "timeInForce": "GTC", "newClientOrderId": "a"}
+    assert items[1]["side"] == "SELL" and items[1]["positionSide"] == "SHORT" and items[1]["type"] == "MARKET"
     assert res["successList"] == [{"orderId": "1", "clientId": "a"}]
+    assert res["failureList"][0]["clientId"] == "b" and res["failureList"][0]["errorCode"] == -2011
+    assert res["failureList"][0]["errorMsg"] == "CANCEL_REJECTED"
     await c.close()
 
 
@@ -146,7 +164,7 @@ async def test_trading_pairs_rules_in_base_coin():
 async def test_market_long_open_params():
     c = client(Router())
     p = await c.order_params(symbol="BTCUSDT", qty="0.0123", side="BUY", tradeSide="OPEN", orderType="MARKET", clientId="cid1")
-    assert p == {"symbol": "BTC-SWAP-USDT", "side": "BUY_OPEN", "type": "LIMIT", "quantity": "12.3", "priceType": "MARKET",
+    assert p == {"symbol": "BTC-SWAP-USDT", "side": "BUY", "positionSide": "LONG", "type": "MARKET", "quantity": "12.3",
                  "newClientOrderId": "cid1"}
     await c.close()
 
@@ -155,7 +173,8 @@ async def test_limit_short_with_tpsl_and_trigger_mapping():
     c = client(Router())
     p = await c.order_params(symbol="BTCUSDT", qty=Decimal("0.5"), side="SELL", tradeSide="OPEN", orderType="LIMIT", price="60000.5",
                              effect="POST_ONLY", tpPrice="55000", tpStopType="MARK_PRICE", slPrice="62000")
-    assert p["side"] == "SELL_OPEN" and p["priceType"] == "INPUT" and p["price"] == "60000.5" and p["timeInForce"] == "POST_ONLY"
+    assert p["side"] == "SELL" and p["positionSide"] == "SHORT" and p["type"] == "LIMIT" and "priceType" not in p
+    assert p["price"] == "60000.5" and p["timeInForce"] == "POST_ONLY"
     assert p["quantity"] == "500"
     assert p["takeProfit"] == "55000" and p["tpTriggerBy"] == "MARK_PRICE"
     assert p["stopLoss"] == "62000" and p["slTriggerBy"] == "CONTRACT_PRICE"   # no stop type given -> default LAST (CONTRACT_PRICE)
@@ -170,15 +189,22 @@ async def test_default_stop_type_is_a_setting():
 
 
 @pytest.mark.parametrize("side,trade_side,pid,expected", [
-    ("BUY", "CLOSE", None, "SELL_CLOSE"),    # Bitunix HEDGE: close long = side BUY + CLOSE -> Toobit SELL_CLOSE
-    ("SELL", "CLOSE", None, "BUY_CLOSE"),    # close short
-    ("SELL", "CLOSE", "BTCUSDT:LONG", "SELL_CLOSE"),   # positionId wins
-    ("BUY", "CLOSE", "BTCUSDT:SHORT", "BUY_CLOSE"),
-    ("SELL", "OPEN", None, "SELL_OPEN"), ("BUY", None, None, "BUY_OPEN")])
-async def test_hedge_side_mapping(side, trade_side, pid, expected):
+    ("BUY", "CLOSE", None, ("SELL", "LONG")),     # J-Rock HEDGE: close long = side BUY + CLOSE -> v2 SELL + LONG
+    ("SELL", "CLOSE", None, ("BUY", "SHORT")),    # close short -> v2 BUY + SHORT
+    ("SELL", "CLOSE", "BTCUSDT:LONG", ("SELL", "LONG")),   # positionId wins
+    ("BUY", "CLOSE", "BTCUSDT:SHORT", ("BUY", "SHORT")),
+    ("SELL", "OPEN", None, ("SELL", "SHORT")), ("BUY", None, None, ("BUY", "LONG"))])
+async def test_hedge_side_mapping_v2(side, trade_side, pid, expected):
     c = client(Router())
     p = await c.order_params(symbol="BTCUSDT", qty="0.01", side=side, tradeSide=trade_side, positionId=pid)
-    assert p["side"] == expected
+    assert (p["side"], p["positionSide"]) == expected
+    await c.close()
+
+
+async def test_closing_order_rejects_attached_tpsl():
+    c = client(Router())
+    with pytest.raises(ValidationError):
+        await c.order_params(symbol="BTCUSDT", qty="0.01", side="BUY", tradeSide="CLOSE", slPrice="1")
     await c.close()
 
 
@@ -195,17 +221,106 @@ async def test_place_order_dry_run_sends_nothing():
     r = Router()
     c = client(r, dry_run=True)
     res = await c.place_order(symbol="BTCUSDT", qty="0.01", side="BUY", tradeSide="OPEN", orderType="MARKET")
-    assert res["dry_run"] is True and res["params"]["quantity"] == "10"
-    assert not r.find("POST", "/api/v1/futures/order")
+    assert res["dry_run"] is True and res["body"]["quantity"] == "10" and res["path"] == "/api/v2/futures/order"
+    assert not r.find("POST", "/api/v2/futures/order")
     await c.close()
 
 
-async def test_place_order_live_path():
-    r = Router({("POST", "/api/v1/futures/order"): lambda q: (200, {"orderId": "99", "clientOrderId": qp(q)["newClientOrderId"],
-                                                                   "status": "NEW"})})
+async def test_place_order_live_path_v2_json_body():
+    r = Router({("POST", "/api/v2/futures/order"): lambda q: (200, v2({"orderId": "99", "clientOrderId": jbody(q)["newClientOrderId"],
+                                                                        "status": "NEW"}))})
     c = client(r)
-    res = await c.place_order(symbol="BTCUSDT", qty="0.002", side="SELL", tradeSide="OPEN", orderType="MARKET")
-    assert res["orderId"] == "99" and res["contracts"] == "2" and res["toobitSide"] == "SELL_OPEN"
+    res = await c.place_order(symbol="BTCUSDT", qty="0.002", side="SELL", tradeSide="OPEN", orderType="MARKET", slPrice="70000")
+    assert res["orderId"] == "99" and res["contracts"] == "2" and res["side"] == "SELL" and res["positionSide"] == "SHORT"
+    req = r.find("POST", "/api/v2/futures/order")[0]
+    q, sig = urlsplit(str(req.url)).query.rsplit("&signature=", 1)
+    assert sig == hmac.new(SECRET.encode(), (q + req.content.decode()).encode(), hashlib.sha256).hexdigest()
+    b = jbody(req)
+    assert b["stopLoss"] == "70000" and b["slTriggerBy"] == "CONTRACT_PRICE" and b["slOrderType"] == "MARKET"
+    await c.close()
+
+
+async def test_v2_error_inside_http_200_raises():
+    r = Router({("POST", "/api/v2/futures/order"): {"code": -1131, "msg": "Balance insufficient"}})
+    c = client(r)
+    with pytest.raises(ExchangeAPIError) as ei:
+        await c.place_order(symbol="BTCUSDT", qty="0.002", side="BUY")
+    assert ei.value.code == -1131 and ei.value.official == "INSUFFICIENT_BALANCE" and "balance" in ei.value.hint.lower()
+    await c.close()
+
+
+async def test_change_leverage_v2_sends_string():
+    r = Router({("POST", "/api/v2/futures/leverage"): v2({"symbolId": "BTC-SWAP-USDT", "leverage": 20})})
+    c = client(r)
+    res = await c.change_leverage("BTCUSDT", 20)
+    p = qp(r.find("POST", "/api/v2/futures/leverage")[0])
+    assert p["symbol"] == "BTC-SWAP-USDT" and p["leverage"] == "20" and res == {"symbolId": "BTC-SWAP-USDT", "leverage": 20}
+    await c.close()
+
+
+V2_ORDER = {"time": "1668418485058", "updateTime": "1668418485058", "orderId": "1289182123551455488", "clientOrderId": "test1115",
+            "symbol": "BTC-SWAP-USDT", "price": "19000", "leverage": "2", "origQty": "10", "executedQty": "4", "avgPrice": "0",
+            "marginLocked": "9.5", "type": "LIMIT", "side": "SELL", "positionSide": "LONG", "timeInForce": "GTC",
+            "status": "PARTIALLY_FILLED", "contractMultiplier": "0.001"}
+
+
+async def test_open_orders_v2_rows():
+    r = Router({("GET", "/api/v2/futures/open-orders"): v2([V2_ORDER])})
+    c = client(r)
+    res = await c.get_pending_orders(symbol="BTCUSDT")
+    o = res["orderList"][0]
+    assert qp(r.find("GET", "/api/v2/futures/open-orders")[0])["symbol"] == "BTC-SWAP-USDT"
+    assert o["qty"] == "0.01" and o["tradeQty"] == "0.004" and o["side"] == "SELL" and o["positionSide"] == "LONG"
+    assert o["tradeSide"] == "CLOSE" and o["status"] == "PART_FILLED" and o["orderType"] == "LIMIT"
+    await c.close()
+
+
+async def test_modify_order_v2_update():
+    r = Router({("POST", "/api/v2/futures/order/update"): v2({**V2_ORDER, "price": "19500"})})
+    c = client(r)
+    res = await c.modify_order(orderId="1289182123551455488", price="19500", qty="0.02", symbol="BTCUSDT")
+    p = qp(r.find("POST", "/api/v2/futures/order/update")[0])
+    assert p["orderId"] == "1289182123551455488" and p["price"] == "19500" and p["quantity"] == "20" and "type" not in p
+    assert res["price"] == "19500"
+    await c.close()
+
+
+async def test_cancel_orders_and_cancel_all_v2():
+    r = Router({("DELETE", "/api/v2/futures/order"): v2({**V2_ORDER, "status": "CANCELED"}),
+                ("DELETE", "/api/v2/futures/batch-orders"): v2(None),
+                ("GET", "/api/v2/futures/open-orders"): v2([V2_ORDER, {**V2_ORDER, "symbol": "DOGE-SWAP-USDT"}])})
+    c = client(r)
+    res = await c.cancel_orders(orderList=[{"orderId": "1"}, {"clientId": "x"}])
+    dels = [qp(x) for x in r.find("DELETE", "/api/v2/futures/order")]
+    assert dels[0]["orderId"] == "1" and dels[1]["origClientOrderId"] == "x" and len(res["successList"]) == 2
+    one = await c.cancel_all_orders("BTCUSDT")
+    assert qp(r.find("DELETE", "/api/v2/futures/batch-orders")[0])["symbol"] == "BTC-SWAP-USDT" and one["result"] is None
+    await c.cancel_all_orders()
+    assert qp(r.find("DELETE", "/api/v2/futures/batch-orders")[1])["symbol"] == "BTC-SWAP-USDT,DOGE-SWAP-USDT"
+    assert "side" not in qp(r.find("DELETE", "/api/v2/futures/batch-orders")[1])
+    await c.close()
+
+
+async def test_order_detail_falls_back_to_algo_order():
+    algo = {"orderId": "7", "symbol": "BTC-SWAP-USDT", "price": "0", "origQty": "2", "type": "STOP_MARKET", "side": "SELL",
+            "positionSide": "LONG", "status": "ORDER_NEW", "stopPrice": "90000", "triggerBy": "CONTRACT_PRICE"}
+    r = Router({("GET", "/api/v2/futures/order"): lambda q: (400, {"code": -2013, "msg": "Order does not exist."}),
+                ("GET", "/api/v2/futures/algo-order"): v2(algo)})
+    c = client(r)
+    o = await c.get_order_detail(orderId="7")
+    assert o["kind"] == "PLAN" and o["triggerPrice"] == "90000" and o["qty"] == "0.002" and o["tradeSide"] == "CLOSE"
+    assert o["stopType"] == "LAST_PRICE" and o["orderType"] == "MARKET"
+    await c.close()
+
+
+async def test_history_trades_v2():
+    r = Router({("GET", "/api/v2/futures/user-trades"): v2([{"time": "1", "id": "9", "orderId": "5", "symbol": "BTC-SWAP-USDT",
+                                                             "price": "19000", "qty": "1", "commissionAsset": "USDT",
+                                                             "commission": "0.01", "side": "BUY", "positionSide": "LONG",
+                                                             "realizedPnl": "0", "isMaker": True}])})
+    c = client(r)
+    t = (await c.get_history_trades(symbol="BTCUSDT"))["tradeList"][0]
+    assert t["qty"] == "0.001" and t["tradeSide"] == "OPEN" and t["roleType"] == "MAKER" and t["fee"] == "0.01"
     await c.close()
 
 
@@ -250,27 +365,35 @@ async def test_history_positions_skip_paging_has_no_duplicates():
 
 # ---------------------------------------------------------------------- TP/SL
 def tpsl_orders(sl_qty="0", tp_qty="0"):
-    return [{"orderId": "11", "symbol": "BTC-SWAP-USDT", "price": "0", "origQty": sl_qty, "type": "STOP_PROFIT_LOSS",
-             "side": "SELL_CLOSE", "status": "ORDER_NEW", "stopPrice": "48000", "triggerBy": "CONTRACT_PRICE",
-             "orderType": "STOP_LONG_LOSS", "triggerType": 0},
-            {"orderId": "12", "symbol": "BTC-SWAP-USDT", "price": "0", "origQty": tp_qty, "type": "STOP_PROFIT_LOSS",
-             "side": "SELL_CLOSE", "status": "ORDER_NEW", "stopPrice": "56000", "triggerBy": "MARK_PRICE",
-             "orderType": "STOP_LONG_PROFIT", "triggerType": 0},
-            {"orderId": "13", "symbol": "BTC-SWAP-USDT", "price": "0", "origQty": "5", "type": "STOP_PROFIT_LOSS",
-             "side": "BUY_CLOSE", "status": "ORDER_NEW", "stopPrice": "60000", "triggerBy": "CONTRACT_PRICE",
-             "orderType": "STOP_SHORT_LOSS"}]
+    """v2 open-algo-orders rows (stopCategory=STOP_PROFIT_LOSS), per the docs examples."""
+    return [{"orderId": "11", "clientOrderId": "c11", "symbol": "BTC-SWAP-USDT", "price": "0", "origQty": sl_qty,
+             "type": "STOP_PROFIT_LOSS_MARKET", "side": "SELL", "positionSide": "LONG", "status": "ORDER_NEW", "stopPrice": "48000",
+             "triggerBy": "CONTRACT_PRICE", "stopOrderType": "STOP_LOSS", "stopType": "FIXED_STOP"},
+            {"orderId": "12", "symbol": "BTC-SWAP-USDT", "price": "56500", "origQty": tp_qty, "type": "STOP_PROFIT_LOSS",
+             "side": "SELL", "positionSide": "LONG", "status": "ORDER_NEW", "stopPrice": "56000", "triggerBy": "MARK_PRICE",
+             "stopOrderType": "TAKE_PROFIT", "stopType": "FIXED_STOP"},
+            {"orderId": "13", "symbol": "BTC-SWAP-USDT", "price": "0", "origQty": "5", "type": "STOP_PROFIT_LOSS_MARKET",
+             "side": "BUY", "positionSide": "SHORT", "status": "ORDER_NEW", "stopPrice": "60000", "triggerBy": "CONTRACT_PRICE",
+             "stopOrderType": "STOP_LOSS", "stopType": "FIXED_STOP"},
+            {"orderId": "14", "symbol": "BTC-SWAP-USDT", "price": "0", "origQty": "1", "type": "STOP_PROFIT_LOSS_MARKET",
+             "side": "SELL", "positionSide": "LONG", "status": "ORDER_NEW", "stopPrice": "0", "triggerBy": "CONTRACT_PRICE",
+             "stopOrderType": "STOP_LOSS", "stopType": "TRAILING_STOP", "activePrice": "95000", "fallbackType": "RATE",
+             "fallbackQuantity": "0.01", "activeStatus": 0}]
 
 
-async def test_pending_tpsl_parsing():
-    r = Router({("GET", "/api/v1/futures/openOrders"): lambda q: (200, tpsl_orders(tp_qty="5"))})
+async def test_pending_tpsl_parsing_v2():
+    r = Router({("GET", "/api/v2/futures/open-algo-orders"): lambda q: (200, v2(tpsl_orders(tp_qty="5")))})
     c = client(r)
     rows = await c.get_pending_tpsl_orders(positionId="BTCUSDT:LONG")
-    assert qp(r.find("GET", "/api/v1/futures/openOrders")[0])["type"] == "STOP_PROFIT_LOSS"
-    assert [x["id"] for x in rows] == ["11", "12"]   # SHORT leg filtered out
-    sl, tp = rows
+    q = qp(r.find("GET", "/api/v2/futures/open-algo-orders")[0])
+    assert q["stopCategory"] == "STOP_PROFIT_LOSS" and q["symbol"] == "BTC-SWAP-USDT" and q["limit"] == "1000"
+    assert [x["id"] for x in rows] == ["11", "12", "14"]   # SHORT leg filtered out
+    sl, tp, trail = rows
     assert sl["slPrice"] == "48000" and sl["slStopType"] == "LAST_PRICE" and sl["slQty"] is None and sl["tpPrice"] is None
+    assert sl["slOrderType"] == "MARKET" and sl["positionId"] == "BTCUSDT:LONG"
     assert tp["tpPrice"] == "56000" and tp["tpStopType"] == "MARK_PRICE" and tp["tpQty"] == "0.005"
-    assert sl["positionId"] == "BTCUSDT:LONG"
+    assert tp["tpOrderType"] == "LIMIT" and tp["tpOrderPrice"] == "56500"
+    assert trail["trailing"] and trail["activePrice"] == "95000" and trail["slPrice"] == "0"
     await c.close()
 
 
@@ -288,17 +411,94 @@ async def test_position_tpsl_uses_trading_stop_full_position():
 
 async def test_modify_position_tpsl_amends_existing_sl_and_places_missing_tp():
     only_sl = [o for o in tpsl_orders() if o["orderId"] == "11"]
-    r = Router({("GET", "/api/v1/futures/openOrders"): lambda q: (200, only_sl),
-                ("POST", "/api/v1/futures/order/update"): {"orderId": "21"},
+    r = Router({("GET", "/api/v2/futures/open-algo-orders"): lambda q: (200, v2(only_sl)),
+                ("POST", "/api/v2/futures/algo-order/update"): v2({"orderId": "21"}),
                 ("POST", "/api/v1/futures/position/trading-stop"): {}})
     c = client(r)
-    await c.modify_position_tpsl_order(symbol="BTCUSDT", positionId="BTCUSDT:LONG", slPrice="49500", slStopType="LAST_PRICE",
-                                       tpPrice="57000")
-    upd = qp(r.find("POST", "/api/v1/futures/order/update")[0])
+    out = await c.modify_position_tpsl_order(symbol="BTCUSDT", positionId="BTCUSDT:LONG", slPrice="49500", slStopType="LAST_PRICE",
+                                             tpPrice="57000")
+    upd = qp(r.find("POST", "/api/v2/futures/algo-order/update")[0])
     assert upd["orderId"] == "11" and upd["type"] == "STOP_PROFIT_LOSS" and upd["stopPrice"] == "49500"
-    assert upd["triggerBy"] == "CONTRACT_PRICE"
+    assert upd["triggerBy"] == "CONTRACT_PRICE" and "quantity" not in upd   # never an implicit 0 (= whole position)
+    assert out["sl"] == {"orderId": "21"}   # the update answers with the replacement's NEW orderId
     ts = qp(r.find("POST", "/api/v1/futures/position/trading-stop")[0])
     assert ts["takeProfit"] == "57000" and "stopLoss" not in ts and ts["side"] == "LONG"
+    await c.close()
+
+
+async def test_attached_sl_covering_the_position_is_amended_not_duplicated():
+    attached = [{**tpsl_orders()[0], "origQty": "20"}]   # SL attached to the opening order: fixed qty = whole position
+    r = Router({("GET", "/api/v2/futures/open-algo-orders"): lambda q: (200, v2(attached)),
+                ("GET", "/api/v1/futures/positions"): POSITIONS[:1],
+                ("POST", "/api/v2/futures/algo-order/update"): v2({"orderId": "22"}),
+                ("POST", "/api/v1/futures/position/trading-stop"): {}})
+    c = client(r)
+    await c.modify_position_tpsl_order(symbol="BTCUSDT", positionId="BTCUSDT:LONG", slPrice="49000")
+    assert qp(r.find("POST", "/api/v2/futures/algo-order/update")[0])["orderId"] == "11"
+    assert not r.find("POST", "/api/v1/futures/position/trading-stop")
+    await c.close()
+
+
+async def test_modify_tpsl_order_can_switch_to_limit_on_v2():
+    r = Router({("POST", "/api/v2/futures/algo-order/update"): v2({**tpsl_orders()[1], "orderId": "31", "price": "56900"})})
+    c = client(r)
+    row = await c.modify_tpsl_order(orderId="12", tpPrice="57000", tpOrderType="LIMIT", tpOrderPrice="56900", tpQty="0.003",
+                                    symbol="BTCUSDT")
+    p = qp(r.find("POST", "/api/v2/futures/algo-order/update")[0])
+    assert p == {**p, "type": "STOP_PROFIT_LOSS", "orderId": "12", "executionType": "LIMIT", "price": "56900",
+                 "stopPrice": "57000", "triggerBy": "CONTRACT_PRICE", "quantity": "3"}
+    assert row["orderId"] == "31" and row["tpOrderPrice"] == "56900"
+    with pytest.raises(ValidationError):
+        await c.modify_tpsl_order(orderId="12", tpOrderType="LIMIT")   # LIMIT needs its order price
+    await c.close()
+
+
+async def test_cancel_tpsl_and_plan_orders_use_v2_algo_delete():
+    r = Router({("DELETE", "/api/v2/futures/algo-order"): v2({"orderId": "12", "status": "ORDER_CANCELED"}),
+                ("DELETE", "/api/v2/futures/batch-cancel-algo-orders"): v2(None)})
+    c = client(r)
+    await c.cancel_tpsl_order("12")
+    await c.cancel_plan_order("13")
+    assert [qp(x)["orderId"] for x in r.find("DELETE", "/api/v2/futures/algo-order")] == ["12", "13"]
+    await c.cancel_all_tpsl_orders("BTCUSDT")
+    p = qp(r.find("DELETE", "/api/v2/futures/batch-cancel-algo-orders")[0])
+    assert p["symbol"] == "BTC-SWAP-USDT" and p["stopCategory"] == "STOP_PROFIT_LOSS"
+    await c.close()
+
+
+async def test_plan_order_params_v2():
+    r = Router({("POST", "/api/v2/futures/algo-order"): lambda q: (200, v2({"orderId": "41", "symbol": "BTC-SWAP-USDT", "price": "0",
+                                                                             "origQty": qp(q)["quantity"], "type": "STOP_MARKET",
+                                                                             "side": "SELL", "positionSide": "LONG",
+                                                                             "status": "ORDER_NEW", "stopPrice": "90000",
+                                                                             "triggerBy": "CONTRACT_PRICE"}))})
+    c = client(r)
+    row = await c.place_plan_order(symbol="BTCUSDT", side="BUY", tradeSide="CLOSE", qty="0.002", triggerPrice="90000")
+    p = qp(r.find("POST", "/api/v2/futures/algo-order")[0])
+    assert p == {**p, "symbol": "BTC-SWAP-USDT", "side": "SELL", "positionSide": "LONG", "type": "STOP_MARKET", "quantity": "2",
+                 "stopPrice": "90000", "triggerBy": "CONTRACT_PRICE"}
+    assert p["newClientOrderId"] and "price" not in p
+    assert row["orderId"] == "41" and row["kind"] == "PLAN" and row["qty"] == "0.002"
+    await c.place_plan_order(symbol="BTCUSDT", side="BUY", qty="0.001", triggerPrice="91000", orderType="LIMIT", price="91100",
+                             stopType="MARK_PRICE", slPrice="85000")
+    p2 = qp(r.find("POST", "/api/v2/futures/algo-order")[1])
+    assert p2["type"] == "STOP" and p2["price"] == "91100" and p2["timeInForce"] == "GTC" and p2["triggerBy"] == "MARK_PRICE"
+    assert p2["positionSide"] == "LONG" and p2["side"] == "BUY" and p2["stopLoss"] == "85000"
+    with pytest.raises(ValidationError):
+        await c.place_plan_order(symbol="BTCUSDT", side="BUY", qty="0.001", triggerPrice="0")
+    await c.close()
+
+
+async def test_history_orders_type_routes_to_algo_history():
+    r = Router({("GET", "/api/v2/futures/history-algo-orders"): v2([{**tpsl_orders()[0], "status": "ORDER_FILLED"}]),
+                ("GET", "/api/v2/futures/history-orders"): v2([V2_ORDER])})
+    c = client(r)
+    tp = await c.get_history_orders(type="STOP_PROFIT_LOSS")
+    assert qp(r.find("GET", "/api/v2/futures/history-algo-orders")[0])["stopCategory"] == "STOP_PROFIT_LOSS"
+    assert tp["orderList"][0]["status"] == "ORDER_FILLED"
+    reg = await c.get_history_orders(symbol="BTCUSDT", limit=5000)
+    assert qp(r.find("GET", "/api/v2/futures/history-orders")[0])["limit"] == "1000"
+    assert reg["orderList"][0]["orderId"] == "1289182123551455488"
     await c.close()
 
 
@@ -320,7 +520,7 @@ def engine_router():
                                                              "nextFundingTime": "1"}],
                    ("GET", "/quote/v1/markPrice"): {"symbolId": "BTC-SWAP-USDT", "price": "51000"},
                    ("GET", "/quote/v1/index"): {"index": {"BTCUSDT": "51001"}},
-                   ("GET", "/api/v1/futures/openOrders"): lambda q: (200, []),
+                   ("GET", "/api/v2/futures/open-algo-orders"): lambda q: (200, v2([])),
                    ("POST", "/api/v1/futures/position/trading-stop"): {}})
 
 
@@ -356,12 +556,12 @@ async def test_engine_close_position_partial_and_full():
     from bitunix_agent.config import Settings
     from bitunix_agent.engine.trading import TradingEngine
     r = engine_router()
-    r.routes.update({("POST", "/api/v1/futures/order"): {"orderId": "5"}, ("POST", "/api/v1/futures/flashClose"): {}})
+    r.routes.update({("POST", "/api/v2/futures/order"): v2({"orderId": "5"}), ("POST", "/api/v1/futures/flashClose"): {}})
     c = client(r)
     eng = TradingEngine(c, None, Settings())
     res = await eng.close_position(symbol="BTCUSDT", percent=50)
-    p = qp(r.find("POST", "/api/v1/futures/order")[0])
-    assert res["ok"] and p["side"] == "SELL_CLOSE" and p["quantity"] == "10" and p["priceType"] == "MARKET"
+    p = jbody(r.find("POST", "/api/v2/futures/order")[0])
+    assert res["ok"] and p["side"] == "SELL" and p["positionSide"] == "LONG" and p["quantity"] == "10" and p["type"] == "MARKET"
     await eng.close_position(symbol="BTCUSDT")
     f = qp(r.find("POST", "/api/v1/futures/flashClose")[0])
     assert f["symbol"] == "BTC-SWAP-USDT" and f["side"] == "LONG"
@@ -369,9 +569,9 @@ async def test_engine_close_position_partial_and_full():
 
 
 # ---------------------------------------------------------------------- transport errors
-async def test_error_payload_becomes_api_error_caught_as_bitunix_error():
+async def test_error_payload_becomes_api_error():
     c = client(Router({("GET", "/quote/v1/depth"): lambda q: (400, {"code": -1121, "msg": "Invalid symbol."})}))
-    with pytest.raises(BitunixAPIError) as ei:
+    with pytest.raises(ExchangeAPIError) as ei:
         await c.get_depth("BTCUSDT", 5)
     assert isinstance(ei.value, ToobitAPIError) and ei.value.code == -1121 and "get_trading_pairs" in ei.value.hint
     await c.close()
@@ -452,37 +652,40 @@ async def test_ws_public_mark_price_both_shapes():
 
 
 # ---------------------------------------------------------------------- wiring
-def test_exchange_setting_and_factory(monkeypatch):
+def test_settings_and_factory_are_toobit_only(monkeypatch):
     from bitunix_agent.config import Settings
     from bitunix_agent.exchange.factory import make_clients
-    from bitunix_agent.exchange.rest import BitunixREST
-    monkeypatch.delenv("EXCHANGE", raising=False)
-    s = Settings()
-    assert s.exchange == "bitunix"
-    assert isinstance(make_clients(s)[0], BitunixREST)
-    monkeypatch.setenv("EXCHANGE", "toobit")
     monkeypatch.setenv("TOOBIT_API_KEY", "k")
     monkeypatch.setenv("TOOBIT_API_SECRET", "s")
     monkeypatch.setenv("TOOBIT_TPSL_STOP_TYPE", "mark_price")
+    monkeypatch.setenv("EXCHANGE", "bitunix")   # ignored: there is no exchange switch any more
     s = Settings()
     rest, ws = make_clients(s)
     assert s.exchange == "toobit" and s.has_keys and isinstance(rest, ToobitREST) and isinstance(ws, ToobitWS)
     assert rest.default_stop_type == "MARK_PRICE" and ws.rest is rest
-    monkeypatch.setenv("EXCHANGE", "kraken")
-    assert Settings().exchange == "bitunix"
+    assert not any(f.startswith("bitunix") for f in vars(s))
 
 
-def test_bitunix_engine_default_stop_type_unchanged():
-    from bitunix_agent.config import Settings
-    from bitunix_agent.engine.trading import TradingEngine
-    from bitunix_agent.exchange.rest import BitunixREST
-    assert TradingEngine(BitunixREST(), None, Settings()).default_stop_type == "MARK_PRICE"
+def test_tool_spec_matches_client_signatures():
+    import inspect
+    from bitunix_agent.exchange.toobit.tool_spec import TOOL_SPEC
+    assert set(TOOL_SPEC) == set(ToobitREST.SUPPORTED)
+    for key, ep in TOOL_SPEC.items():
+        sig = inspect.signature(getattr(ToobitREST, key))
+        has_kw = any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values())
+        for prm in ep["params"]:
+            assert has_kw or prm["name"] in sig.parameters, (key, prm["name"])
+        for name, prm in sig.parameters.items():   # every required client argument is required in the tool schema
+            if name != "self" and prm.default is inspect.Parameter.empty and prm.kind is prm.POSITIONAL_OR_KEYWORD:
+                assert any(x["name"] == name and x["required"] for x in ep["params"]), (key, name)
+        assert ep["toobit"] and all(("v1 " in t or "v2 " in t or "(none" in t) for t in ep["toobit"])
 
 
 def test_toobit_tool_set():
     from bitunix_agent.agent.tools import build_tools
-    bt, tb = build_tools(), build_tools("toobit")
-    assert "api_place_order" in tb and "api_get_trading_settings" in tb
-    assert "Toobit" in tb["api_place_order"].description and "Bitunix" in bt["api_place_order"].description
+    tb = build_tools()
+    assert {"api_place_order", "api_get_trading_settings", "api_place_plan_order", "api_cancel_all_tpsl_orders"} <= set(tb)
+    assert "/api/v2/futures/order" in tb["api_place_order"].description
+    assert "/api/v1/futures/position/trading-stop" in tb["api_place_tpsl_order"].description
     assert "3d" not in tb["technical_analysis"].parameters["properties"]["interval"]["enum"]
-    assert set(bt) == set(tb)   # same tool names on both exchanges
+    assert all("bitunix" not in t.description.lower() for t in tb.values())

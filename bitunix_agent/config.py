@@ -44,11 +44,13 @@ def _list(name: str) -> list[str]:
     return [x.strip() for x in os.getenv(name, "").split(",") if x.strip()]
 
 
-def _bitunix_proxy(name: str = "BITUNIX_PROXY") -> str | None:
-    """BITUNIX_PROXY (or TOOBIT_PROXY), unless it points at this agent's own HTTP API port (a common copy-paste mistake that gives 404s)."""
+def _proxy_setting(name: str = "TOOBIT_PROXY") -> str | None:
+    """TOOBIT_PROXY, unless it points at this agent's own HTTP API port (a common copy-paste mistake that gives 404s)."""
     p = (os.getenv(name) or "").split("#")[0].strip()
     if not p:
         return None
+    if p.lower() in ("direct", "none", "off", "no"):
+        return "direct"   # force a direct connection (ignore HTTPS_PROXY / HTTP_PROXY from the environment)
     if "://" not in p:
         p = "http://" + p
     import re as _re
@@ -59,14 +61,6 @@ def _bitunix_proxy(name: str = "BITUNIX_PROXY") -> str | None:
         return None
     return p
 
-
-def _exchange() -> str:
-    """EXCHANGE: bitunix (default) or toobit."""
-    v = (os.getenv("EXCHANGE") or "bitunix").split("#", 1)[0].strip().strip("\"'").lower()
-    if v not in ("bitunix", "toobit"):
-        print(f"EXCHANGE={v!r} is not supported (bitunix | toobit). Using bitunix.")
-        return "bitunix"
-    return v
 
 
 def _s(name: str, default: str) -> str:
@@ -102,20 +96,9 @@ def _api_host() -> str:
 
 @dataclass
 class Settings:
-    # ---------------- Bitunix
-    bitunix_api_key: str = field(default_factory=lambda: os.getenv("BITUNIX_API_KEY", ""))
-    bitunix_secret_key: str = field(default_factory=lambda: os.getenv("BITUNIX_SECRET_KEY", ""))
-    bitunix_rest_url: str = field(default_factory=lambda: os.getenv("BITUNIX_REST_URL", "https://fapi.bitunix.com"))
-    bitunix_ws_public: str = field(default_factory=lambda: os.getenv("BITUNIX_WS_PUBLIC", "wss://fapi.bitunix.com/public/"))
-    bitunix_ws_private: str = field(default_factory=lambda: os.getenv("BITUNIX_WS_PRIVATE", "wss://fapi.bitunix.com/private/"))
+    # ---------------- Toobit USDT-M futures (the only exchange)
     margin_coin: str = field(default_factory=lambda: os.getenv("MARGIN_COIN", "USDT"))
-    http_proxy: str | None = field(default_factory=lambda: _bitunix_proxy())
     dry_run: bool = field(default_factory=lambda: _b("DRY_RUN", True))
-
-    # ---------------- Exchange selection (bitunix | toobit). Switching needs a restart.
-    exchange: str = field(default_factory=lambda: _exchange())
-
-    # ---------------- Toobit (used when EXCHANGE=toobit)
     toobit_api_key: str = field(default_factory=lambda: os.getenv("TOOBIT_API_KEY", ""))
     toobit_api_secret: str = field(default_factory=lambda: os.getenv("TOOBIT_API_SECRET", ""))
     toobit_rest_url: str = field(default_factory=lambda: _s("TOOBIT_REST_URL", "https://api.toobit.com"))
@@ -123,7 +106,7 @@ class Settings:
     toobit_recv_window: int = field(default_factory=lambda: int(_f("TOOBIT_RECV_WINDOW", 5000)))
     toobit_tpsl_stop_type: str = field(default_factory=lambda: _s("TOOBIT_TPSL_STOP_TYPE", "LAST_PRICE").upper())
     toobit_listenkey_keepalive_min: float = field(default_factory=lambda: _f("TOOBIT_LISTENKEY_KEEPALIVE_MIN", 30))
-    toobit_proxy: str | None = field(default_factory=lambda: _bitunix_proxy("TOOBIT_PROXY"))
+    toobit_proxy: str | None = field(default_factory=lambda: _proxy_setting("TOOBIT_PROXY"))
 
     # ---------------- LLM
     llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "openai"))   # openai|anthropic|deepseek|openrouter|dashscope|custom
@@ -162,18 +145,11 @@ class Settings:
     timezone: str = field(default_factory=lambda: os.getenv("TIMEZONE", "Asia/Tehran"))
     watch_symbols: list[str] = field(default_factory=lambda: _list("WATCH_SYMBOLS") or ["BTCUSDT", "ETHUSDT"])
 
-    @property
-    def has_keys(self) -> bool:
-        if self.exchange == "toobit":
-            return bool(self.toobit_api_key and self.toobit_api_secret)
-        return bool(self.bitunix_api_key and self.bitunix_secret_key)
+    exchange = "toobit"   # not a setting: J-Rock is Toobit-only (read-only marker for logs and prompts)
 
     @property
-    def exchange_keys(self) -> tuple[str, str]:
-        """(api key, secret) of the selected exchange."""
-        if self.exchange == "toobit":
-            return self.toobit_api_key, self.toobit_api_secret
-        return self.bitunix_api_key, self.bitunix_secret_key
+    def has_keys(self) -> bool:
+        return bool(self.toobit_api_key and self.toobit_api_secret)
 
 
 settings = Settings()

@@ -11,15 +11,14 @@ SECRET_HINTS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PASS")
 
 # Every setting the agent understands, with a one-line description (shown by the get_settings tool).
 KNOWN = {
-    "BITUNIX_API_KEY": "Bitunix API key", "BITUNIX_SECRET_KEY": "Bitunix secret key", "MARGIN_COIN": "default USDT",
+    "MARGIN_COIN": "default USDT",
     "DRY_RUN": "true = simulate orders, false = real trading",
-    "EXCHANGE": "bitunix (default) | toobit: which exchange J-Rock trades on (restart needed)",
     "TOOBIT_API_KEY": "Toobit API key", "TOOBIT_API_SECRET": "Toobit API secret",
     "TOOBIT_REST_URL": "default https://api.toobit.com", "TOOBIT_WS_URL": "default wss://stream.toobit.com",
     "TOOBIT_RECV_WINDOW": "signed request validity window in ms (default 5000, max 60000)",
-    "TOOBIT_TPSL_STOP_TYPE": "LAST_PRICE (default) or MARK_PRICE: Toobit TP/SL trigger when a call does not name one",
+    "TOOBIT_TPSL_STOP_TYPE": "LAST_PRICE (default) or MARK_PRICE: TP/SL trigger when a call does not name one",
     "TOOBIT_LISTENKEY_KEEPALIVE_MIN": "minutes between Toobit user-stream keepalives (default 30; key expires after 60)",
-    "TOOBIT_PROXY": "proxy for Toobit REST/WS (optional)", "BITUNIX_PROXY": "proxy for Bitunix REST (optional)",
+    "TOOBIT_PROXY": "proxy for Toobit REST/WS (optional; direct = no proxy)",
     "LLM_PROVIDER": "openai | anthropic | deepseek | openrouter | dashscope | custom", "LLM_MODEL": "model name, or auto (AutoSetModelByKey): picks a working model from the endpoint's /models list", "LLM_MODEL_PREFER": "with LLM_MODEL=auto: comma list of preferred model names/parts, tried first", "LLM_AUTO_MAX_TRIES": "with LLM_MODEL=auto: how many listed models to probe (default 15)", "LLM_TIMEOUT_SEC": "seconds to wait for one LLM reply (default 120, 60 with LLM_MODEL=auto; then auto switches model)", "LLM_AUTO_COOLDOWN_SEC": "with LLM_MODEL=auto: seconds a failed model is skipped before retrying it (default 600)",
     "LLM_API_KEY": "LLM key", "LLM_BASE_URL": "custom OpenAI-compatible URL", "LLM_TEMPERATURE": "0-1",
     "LLM_MAX_TOOL_ROUNDS": "max tool steps per message", "LLM_MAX_CONCURRENCY": "LLM requests at once (default 1)",
@@ -39,7 +38,7 @@ KNOWN = {
     "API_HOST": "listen address, keep 0.0.0.0 (never a domain)", "API_PORT": "listen port, default 8080",
 }
 NEEDS_RESTART = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_PROXY", "TELEGRAM_API_URL", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_PROXY",
-                 "API_TOKEN", "BITUNIX_PROXY", "EXCHANGE", "TOOBIT_PROXY", "TOOBIT_REST_URL", "TOOBIT_WS_URL",
+                 "API_TOKEN", "TOOBIT_PROXY", "TOOBIT_REST_URL", "TOOBIT_WS_URL",
                  "TOOBIT_LISTENKEY_KEEPALIVE_MIN", "WATCH_SYMBOLS", "DATABASE_URL", "API_HOST", "API_PORT"}
 
 

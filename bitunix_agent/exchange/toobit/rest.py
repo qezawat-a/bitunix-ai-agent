@@ -1,18 +1,26 @@
-"""Async REST client for Toobit USDT-M perpetual futures, shaped like the Bitunix client.
+"""Async REST client for Toobit USDT-M perpetual futures (API v2 for orders, plan orders and TP/SL; v1 where v2 has no
+equivalent).
 
-Why an adapter: J-Rock's engine, tools and monitor were written against Bitunix (method names, parameter names,
-response fields, quantities in base coin). This client keeps that surface:
-- same method names (get_tickers, get_kline, place_order, get_pending_positions, place_tpsl_order, ...)
-- same parameter names (symbol=BTCUSDT, qty in BASE coin, side BUY/SELL + tradeSide OPEN/CLOSE, positionId)
-- same response fields (lastPrice, markPrice, positionId, qty, unrealizedPNL, tpPrice/slPrice, ...)
-and translates to Toobit underneath:
+J-Rock's engine, tools and monitor use one internal call surface (method names, parameter names, response fields,
+quantities in base coin). This client keeps that surface and translates to Toobit underneath:
 - symbols BTCUSDT <-> BTC-SWAP-USDT
 - quantities base coin <-> contracts (contracts = base / contractMultiplier, floored to minTradePrecision)
-- hedge sides BUY_OPEN / SELL_OPEN / BUY_CLOSE / SELL_CLOSE
+- hedge positions: v2 side BUY/SELL + positionSide LONG/SHORT (open long = BUY+LONG, close long = SELL+LONG,
+  open short = SELL+SHORT, close short = BUY+SHORT)
 - TP/SL trigger LAST_PRICE <-> CONTRACT_PRICE (Toobit's name for the last traded price), MARK_PRICE <-> MARK_PRICE
 - Toobit has no positionId; a position is (symbol, side) in hedge mode, so positionId = "BTCUSDT:LONG"
 
-Transport: HMAC-SHA256 signing, timestamp + recvWindow, server-clock sync (GET /api/v1/time) and re-sync on -1021,
+API versions (docs: https://api-docs.toobit.com/api/usdt-m-api-v2.html, changelog 2026-04-24 and 2026-11-17):
+- v2 /api/v2/futures/*: new/batch/update/cancel/query regular orders, open/history orders, user trades, plan orders
+  (algo-order STOP / STOP_MARKET), TP/SL query/update/cancel (algo-order with stopCategory=STOP_PROFIT_LOSS), leverage.
+  v2 answers are wrapped as {"code": 200, "msg": "success", "data": ...}; the client returns `data`.
+- v1 (no v2 equivalent): market data (/quote/v1/*, exchangeInfo, funding, risk limits, time), balance, positions,
+  history positions, leverage/margin-type query, margin type, position margin, commission rate, flash close,
+  position TP/SL creation (/api/v1/futures/position/trading-stop: the v2 docs say there is no v2 creation endpoint),
+  user-data-stream listenKey.
+
+Transport: HMAC-SHA256 signing (totalParams = queryString + body; v2 JSON bodies are compact and signed byte-for-byte
+after the query string with no '&'), timestamp + recvWindow, server-clock sync (GET /api/v1/time) and re-sync on -1021,
 weight-based rate limiting (REQUEST_WEIGHT 3000/min, ORDERS 60/2s per the docs) with back-off on HTTP 429,
 GET retries on network errors, never a blind resend of a mutating request, DRY_RUN for every mutating call.
 """
@@ -27,7 +35,7 @@ from typing import Any
 
 import httpx
 
-from ..errors import BitunixAPIError, BitunixNetworkError, ValidationError
+from ..errors import ExchangeAPIError, ExchangeNetworkError, ValidationError
 from ..symbols import D
 from .signing import build_query, compact_json, sign
 from .symbols import from_toobit, to_toobit
@@ -36,70 +44,53 @@ log = logging.getLogger("toobit.rest")
 
 REST_BASE_URL = "https://api.toobit.com"
 
-# ---------------------------------------------------------------------- Toobit error codes (docs: USDT-M Error Codes)
-TOOBIT_ERRORS: dict[int, str] = {
-    -1000: "UNKNOWN", -1001: "DISCONNECTED", -1002: "UNAUTHORIZED", -1003: "TOO_MANY_REQUESTS", -1005: "NO_PERMISSION",
-    -1006: "UNEXPECTED_RESP (execution status unknown)", -1007: "TIMEOUT (execution status unknown)",
-    -1015: "TOO_MANY_ORDERS", -1016: "SERVICE_SHUTTING_DOWN", -1020: "UNSUPPORTED_OPERATION",
-    -1021: "INVALID_TIMESTAMP", -1022: "INVALID_SIGNATURE", -1023: "BIND_IP_WHITE_LIST_FIRST",
-    -1102: "MANDATORY_PARAM_EMPTY_OR_MALFORMED", -1103: "UNKNOWN_PARAM", -1107: "API_KEY_EMPTY",
-    -1111: "BAD_PRECISION", -1120: "BAD_INTERVAL", -1121: "BAD_SYMBOL", -1125: "INVALID_LISTEN_KEY",
-    -1130: "INVALID_PARAMETER", -1131: "INSUFFICIENT_BALANCE", -1132: "ORDER_PRICE_TOO_HIGH",
-    -1133: "ORDER_PRICE_TOO_SMALL", -1134: "ORDER_PRICE_PRECISION_TOO_LONG", -1135: "ORDER_QUANTITY_TOO_BIG",
-    -1136: "ORDER_QUANTITY_TOO_SMALL", -1137: "ORDER_QUANTITY_PRECISION_TOO_LONG", -1138: "ORDER_PRICE_WAVE_EXCEED",
-    -1139: "ORDER_HAS_FILLED", -1141: "ORDER_DUPLICATED", -1142: "ORDER_CANCELLED", -1143: "ORDER_NOT_FOUND_ON_ORDER_BOOK",
-    -1145: "ORDER_NOT_SUPPORT_CANCELLATION", -1146: "ORDER_CREATION_TIMEOUT", -1149: "CREATE_ORDER_FAILED",
-    -1151: "SYMBOL_PROHIBIT_ORDER", -1156: "ORDER_QUANTITY_INVALID", -1157: "SYMBOL_API_TRADING_NOT_AVAILABLE",
-    -100010: "Invalid Symbols",
-}
-TOOBIT_HINTS: dict[int, str] = {
-    -1003: "Rate limit hit; the client backs off until X-Api-Limit-Reset-Timestamp. Poll less, use WebSocket data.",
-    -1015: "Order rate limit (60 per 2 s) hit; wait and send fewer orders.",
-    -1021: "Clock drift; the client re-syncs with GET /api/v1/time and retries once.",
-    -1022: "Signature mismatch: check TOOBIT_API_SECRET (and TOOBIT_API_KEY).",
-    -1023: "Add this server's IP to the Toobit API key whitelist.",
-    -1107: "Set TOOBIT_API_KEY and TOOBIT_API_SECRET.",
-    -1121: "Unknown symbol. Use get_trading_pairs (BTCUSDT maps to BTC-SWAP-USDT).",
-    -100010: "Unknown symbol. Use get_trading_pairs (BTCUSDT maps to BTC-SWAP-USDT).",
-    -1131: "Insufficient balance: reduce qty or leverage need, check get_single_account.available.",
-    -1136: "Qty below the contract minimum: check minTradeVolume in get_trading_pairs.",
-    -1137: "Qty precision too long: round to basePrecision.",
-    -1134: "Price precision too long: round to quotePrecision.",
-    -1138: "Price outside the allowed band around mark price (priceProtectScope).",
-}
-SAFE_RETRY = {-1003, -1015, -1021}   # rejected before execution: safe to retry even for orders
+# ---------------------------------------------------------------------- v2 paths (docs: Account & Trades (v2))
+V2 = "/api/v2/futures"
+P_ORDER = f"{V2}/order"                       # POST new, GET one, DELETE one
+P_BATCH = f"{V2}/batch-orders"                # POST batch new (JSON array body), DELETE cancel by symbol(s)
+P_ORDER_UPDATE = f"{V2}/order/update"
+P_OPEN_ORDERS = f"{V2}/open-orders"
+P_HISTORY_ORDERS = f"{V2}/history-orders"
+P_USER_TRADES = f"{V2}/user-trades"
+P_ALGO = f"{V2}/algo-order"                   # POST new plan order, GET one, DELETE one (plan or TP/SL)
+P_ALGO_UPDATE = f"{V2}/algo-order/update"
+P_OPEN_ALGO = f"{V2}/open-algo-orders"
+P_HISTORY_ALGO = f"{V2}/history-algo-orders"
+P_BATCH_CANCEL_ALGO = f"{V2}/batch-cancel-algo-orders"
+P_LEVERAGE = f"{V2}/leverage"
+# v2 POSTs whose business parameters go in a compact JSON body (the docs' "JSON Request Body Signing Examples (API v2)"
+# use a JSON body for new order and batch orders); every other call sends its parameters in the query string.
+V2_JSON_BODY = {P_ORDER, P_BATCH}
+
+# ---------------------------------------------------------------------- v1 paths still used (no v2 equivalent)
+P_TRADING_STOP = "/api/v1/futures/position/trading-stop"
 
 # ---------------------------------------------------------------------- endpoint weights (docs)
-W_ORDER = {"/api/v1/futures/order", "/api/v1/futures/batchOrders", "/api/v1/futures/order/update",
-           "/api/v1/futures/flashClose", "/api/v1/futures/reversePosition", "/api/v1/futures/position/trading-stop"}
-WEIGHTS = {"/api/v1/futures/positions": 5, "/api/v1/futures/balance": 5, "/api/v1/futures/historyOrders": 5,
-           "/api/v1/futures/historyPositions": 5, "/api/v1/futures/userTrades": 5, "/api/v1/futures/accountLeverage": 5,
-           "/api/v1/futures/commissionRate": 5, "/api/v1/futures/todayPnl": 5, "/api/v1/futures/cancelOrderByIds": 3,
-           "/api/v1/futures/position/trading-stop": 3, "/api/v1/futures/order/update": 2,
-           "/api/v1/futures/reversePosition": 5, "/quote/v1/contract/ticker/24hr": 40}
+W_ORDER = {("POST", P_ORDER), ("POST", P_BATCH), ("POST", P_ORDER_UPDATE), ("POST", P_ALGO), ("POST", P_ALGO_UPDATE),
+           ("POST", "/api/v1/futures/flashClose"), ("POST", P_TRADING_STOP)}
+WEIGHTS = {("POST", P_BATCH): 2, ("DELETE", P_BATCH): 3, ("POST", P_ORDER_UPDATE): 2, ("GET", P_HISTORY_ORDERS): 5,
+           ("GET", P_USER_TRADES): 5, ("POST", P_ALGO_UPDATE): 2, ("GET", P_HISTORY_ALGO): 5,
+           ("DELETE", P_BATCH_CANCEL_ALGO): 3,
+           ("GET", "/api/v1/futures/positions"): 5, ("GET", "/api/v1/futures/balance"): 5,
+           ("GET", "/api/v1/futures/historyPositions"): 5, ("GET", "/api/v1/futures/accountLeverage"): 5,
+           ("GET", "/api/v1/futures/commissionRate"): 5, ("GET", "/api/v1/futures/todayPnl"): 5,
+           ("POST", P_TRADING_STOP): 3, ("GET", "/quote/v1/contract/ticker/24hr"): 40}
 KLINE_INTERVALS = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "1w", "1M")
 _IV_MS = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000, "M": 2_592_000_000}
+PAGE_MAX = 1000   # largest page the v2 list endpoints accept (docs: limit max 1000)
 
 STOP_TO_TOOBIT = {"LAST_PRICE": "CONTRACT_PRICE", "LAST": "CONTRACT_PRICE", "CONTRACT_PRICE": "CONTRACT_PRICE",
                   "MARK_PRICE": "MARK_PRICE", "MARK": "MARK_PRICE"}
 STOP_FROM_TOOBIT = {"CONTRACT_PRICE": "LAST_PRICE", "MARK_PRICE": "MARK_PRICE"}
 EFFECTS = {"GTC", "IOC", "FOK", "POST_ONLY"}
-STATUS_TO_BITUNIX = {"PENDING_NEW": "INIT", "NEW": "NEW", "PARTIALLY_FILLED": "PART_FILLED", "FILLED": "FILLED",
-                     "CANCELED": "CANCELED", "PENDING_CANCEL": "NEW", "REJECTED": "CANCELED"}
+STATUS_MAP = {"PENDING_NEW": "INIT", "NEW": "NEW", "PARTIALLY_FILLED": "PART_FILLED", "FILLED": "FILLED",
+              "CANCELED": "CANCELED", "PENDING_CANCEL": "NEW", "REJECTED": "CANCELED"}
+# v1 combined hedge side -> v2 (side, positionSide) (docs: Basic information > Order side, the v1/v2 table)
+V1_TO_V2_SIDE = {"BUY_OPEN": ("BUY", "LONG"), "SELL_OPEN": ("SELL", "SHORT"), "BUY_CLOSE": ("BUY", "SHORT"),
+                 "SELL_CLOSE": ("SELL", "LONG")}
+NOT_FOUND = {-2013, -1143}
 
-
-class ToobitAPIError(BitunixAPIError):
-    """Same shape as BitunixAPIError (so every existing except-clause catches it), with Toobit's code table."""
-
-    def __init__(self, code, msg: str, endpoint: str = "", request: dict | None = None, http_status: int = 200):
-        super().__init__(code, msg, endpoint, request, http_status)
-        self.official = TOOBIT_ERRORS.get(self.code, "Toobit error")
-        self.hint = TOOBIT_HINTS.get(self.code, "")
-        Exception.__init__(self, f"[{code}] {msg} ({self.official}) @ {endpoint}" + (f" | fix: {self.hint}" if self.hint else ""))
-
-    @property
-    def retryable(self) -> bool:
-        return self.code in SAFE_RETRY
+ToobitAPIError = ExchangeAPIError   # Toobit's error answer (code table in exchange/errors.py)
 
 
 class _Bucket:
@@ -163,7 +154,9 @@ class ToobitREST:
         self.weight = _Bucket(3000, 60)
         self.orders = _Bucket(60, 2)
         kw: dict[str, Any] = {"timeout": timeout, "transport": transport}
-        if proxy:
+        if proxy == "direct":
+            kw["trust_env"] = False          # TOOBIT_PROXY=direct: ignore HTTPS_PROXY / HTTP_PROXY
+        elif proxy:
             kw["proxy"] = proxy
         self._http = httpx.AsyncClient(**kw)
         self.on_request = None
@@ -191,8 +184,9 @@ class ToobitREST:
 
     async def request(self, method: str, path: str, *, query: dict | None = None, body: Any = None, signed: bool = True,
                       key: str = "raw", mutating: bool | None = None, client_id: str | None = None) -> Any:
-        """Raw Toobit request. query = params (sent in the query string, in this order); body = JSON body (batch only).
-        Usable for any Toobit path, including ones added after this build."""
+        """Raw Toobit request. query = params (sent in the query string, in this order); body = JSON body (v2 new order /
+        batch orders), sent compact and signed after the query string. A v2 answer {"code": 200, "data": ...} returns its
+        `data`. Usable for any Toobit path, including ones added after this build."""
         method = method.upper()
         mutating = method != "GET" if mutating is None else mutating
         params = {k: v for k, v in (query or {}).items() if v is not None}
@@ -212,8 +206,8 @@ class ToobitREST:
         resynced = False
         while True:
             attempt += 1
-            await self.weight.take(WEIGHTS.get(path, 1))
-            if mutating and path in W_ORDER:
+            await self.weight.take(WEIGHTS.get((method, path), 1))
+            if mutating and (method, path) in W_ORDER:
                 await self.orders.take(1)
             p = dict(params)
             headers = {"Content-Type": "application/json" if body is not None else "application/x-www-form-urlencoded"}
@@ -234,7 +228,7 @@ class ToobitREST:
                 if not mutating and attempt <= self.max_retries:
                     await asyncio.sleep(min(2 ** attempt * 0.25, 4))
                     continue
-                raise BitunixNetworkError(key, repr(e), state_unknown=mutating, client_id=client_id) from e
+                raise ExchangeNetworkError(key, repr(e), state_unknown=mutating, client_id=client_id) from e
             if self.on_request:
                 try:
                     self.on_request({"endpoint": key, "method": method, "path": path, "params": params, "status": resp.status_code,
@@ -259,7 +253,7 @@ class ToobitREST:
                     await asyncio.sleep(min(2 ** attempt * 0.25, 4))
                     continue
                 if resp.status_code >= 500 and mutating:
-                    raise BitunixNetworkError(key, f"HTTP {resp.status_code}: execution status unknown", state_unknown=True,
+                    raise ExchangeNetworkError(key, f"HTTP {resp.status_code}: execution status unknown", state_unknown=True,
                                               client_id=client_id)
                 why = " (WAF limit or region block)" if resp.status_code == 403 else ""
                 raise ToobitAPIError(resp.status_code, f"non-JSON HTTP {resp.status_code}{why}: {resp.text[:200]}", key, params,
@@ -271,6 +265,8 @@ class ToobitREST:
                 code = None
             ok = resp.status_code < 400 and (code is None or code in (0, 200))
             if ok:
+                if path.startswith("/api/v2/") and isinstance(payload, dict) and "code" in payload:
+                    return payload.get("data")
                 return payload
             code = code if code is not None else resp.status_code
             err = ToobitAPIError(code, (payload.get("msg") or payload.get("message") or "") if isinstance(payload, dict) else str(payload),
@@ -286,7 +282,7 @@ class ToobitREST:
                 await asyncio.sleep(0.5 * attempt)
                 continue
             if resp.status_code >= 500 and mutating:
-                raise BitunixNetworkError(key, f"HTTP {resp.status_code} {err}: execution status unknown", state_unknown=True,
+                raise ExchangeNetworkError(key, f"HTTP {resp.status_code} {err}: execution status unknown", state_unknown=True,
                                           client_id=client_id)
             raise err
 
@@ -294,6 +290,9 @@ class ToobitREST:
         return await self.request("GET", path, query=params, signed=signed, key=key)
 
     async def _post(self, path, params=None, key="raw", client_id=None):
+        if path in V2_JSON_BODY:
+            body = {k: v for k, v in (params or {}).items() if v is not None}
+            return await self.request("POST", path, body=body, signed=True, key=key, client_id=client_id)
         return await self.request("POST", path, query=params, signed=True, key=key, client_id=client_id)
 
     async def _delete(self, path, params=None, key="raw"):
@@ -340,7 +339,7 @@ class ToobitREST:
         return {f.get("filterType"): f for f in c.get("filters", [])}
 
     def _pair_from_contract(self, c: dict) -> dict:
-        """Toobit contract spec -> Bitunix get_trading_pairs row (quantities in base coin)."""
+        """Toobit contract spec -> J-Rock get_trading_pairs row (quantities in base coin)."""
         f = self._filters(c)
         lot, price, lim = f.get("LOT_SIZE", {}), f.get("PRICE_FILTER", {}), f.get("LIMIT_TRADING", {})
         mult = D(c["contractMultiplier"])
@@ -484,7 +483,8 @@ class ToobitREST:
         return {"symbol": from_toobit(to_toobit(symbol)), "marginCoin": marginCoin, "leverage": r.get("leverage"), "marginMode": mm}
 
     async def change_leverage(self, symbol: str, leverage: int, marginCoin: str = "USDT") -> Any:
-        return await self._post("/api/v1/futures/leverage", {"symbol": to_toobit(symbol), "leverage": int(leverage)}, key="change_leverage")
+        """v2 POST /api/v2/futures/leverage (leverage is a string in the request; data = {symbolId, leverage})."""
+        return await self._post(P_LEVERAGE, {"symbol": to_toobit(symbol), "leverage": str(int(leverage))}, key="change_leverage")
 
     async def change_margin_mode(self, marginMode: str, symbol: str, marginCoin: str = "USDT") -> Any:
         mt = {"ISOLATION": "ISOLATED", "ISOLATED": "ISOLATED", "CROSS": "CROSS", "CROSSED": "CROSS"}.get(str(marginMode).upper())
@@ -557,29 +557,31 @@ class ToobitREST:
         return {"positionList": rows, "total": len(rows),
                 "note": "Toobit: realizedPNL = realizedPnlWithoutFee, fee = openFee + closeFee; funding is not reported per position (0)."}
 
-    # ================================================================== orders
+    # ================================================================== orders (v2)
+    async def _conv(self, toobit_symbol: str, q) -> Any:
+        if toobit_symbol and toobit_symbol in self._contracts:
+            return await self.to_base(toobit_symbol, q or 0)
+        return q
+
     async def _order_row(self, o: dict) -> dict:
-        sym = from_toobit(o.get("symbol", ""))
+        """v2 regular order -> J-Rock order row (quantities in base coin)."""
         ts = o.get("symbol", "")
-        side = str(o.get("side", ""))
-        direction, _, trade_side = side.partition("_")
-        conv = (lambda q: self.to_base(ts, q)) if ts else (lambda q: _aw(q))
-        return {"orderId": o.get("orderId"), "clientId": o.get("clientOrderId"), "symbol": sym,
-                "qty": await conv(o.get("origQty") or 0), "tradeQty": await conv(o.get("executedQty") or o.get("executeQty") or 0),
-                "price": o.get("price"), "avgPrice": o.get("avgPrice"), "side": direction, "tradeSide": trade_side or None,
-                "positionSide": _position_side_of(side), "orderType": "MARKET" if o.get("priceType") == "MARKET" else o.get("type"),
-                "type": o.get("type"), "effect": o.get("timeInForce"), "leverage": o.get("leverage"),
-                "status": STATUS_TO_BITUNIX.get(o.get("status", ""), o.get("status")), "toobitStatus": o.get("status"),
-                "ctime": o.get("time"), "mtime": o.get("updateTime"), "stopPrice": o.get("stopPrice"),
-                "triggerBy": STOP_FROM_TOOBIT.get(o.get("triggerBy", ""), o.get("triggerBy")), "toobitSide": side}
+        side, pos_side = _row_sides(o)
+        return {"orderId": o.get("orderId"), "clientId": o.get("clientOrderId"), "symbol": from_toobit(ts),
+                "qty": await self._conv(ts, o.get("origQty")), "tradeQty": await self._conv(ts, o.get("executedQty")),
+                "price": o.get("price"), "avgPrice": o.get("avgPrice"), "side": side, "tradeSide": _trade_side(side, pos_side),
+                "positionSide": pos_side, "orderType": o.get("type"), "type": o.get("type"), "effect": o.get("timeInForce"),
+                "leverage": o.get("leverage"), "status": STATUS_MAP.get(o.get("status", ""), o.get("status")),
+                "toobitStatus": o.get("status"), "ctime": o.get("time"), "mtime": o.get("updateTime"),
+                "marginLocked": o.get("marginLocked"), "contracts": o.get("origQty")}
 
     def _side(self, side: str, trade_side: str | None, position_id: str | None) -> str:
-        """Bitunix HEDGE convention -> Toobit side.
+        """J-Rock HEDGE convention -> Toobit hedge side (v1 names, converted to v2 by _v2_sides).
         OPEN: BUY -> BUY_OPEN (long), SELL -> SELL_OPEN (short).
-        CLOSE: Bitunix closes a long with side BUY + tradeSide CLOSE (side = the position's side), Toobit closes a long with
-        SELL_CLOSE and a short with BUY_CLOSE. positionId (BTCUSDT:LONG) wins when given."""
+        CLOSE: J-Rock closes a long with side BUY + tradeSide CLOSE (side = the position's direction); Toobit closes a long
+        with SELL_CLOSE (v2 SELL + LONG) and a short with BUY_CLOSE (v2 BUY + SHORT). positionId (BTCUSDT:LONG) wins."""
         s, t = str(side or "").upper(), str(trade_side or "OPEN").upper()
-        if s in ("BUY_OPEN", "SELL_OPEN", "BUY_CLOSE", "SELL_CLOSE"):
+        if s in V1_TO_V2_SIDE:
             return s
         if t == "CLOSE":
             pos = _parse_pid(position_id)[1] if position_id else ("LONG" if s in ("BUY", "LONG") else "SHORT")
@@ -590,31 +592,14 @@ class ToobitREST:
             return "SELL_OPEN"
         raise ValidationError("place_order", [f"side must be BUY or SELL, got {side!r}"])
 
+    def _v2_sides(self, side: str, trade_side: str | None, position_id: str | None) -> tuple[str, str]:
+        return V1_TO_V2_SIDE[self._side(side, trade_side, position_id)]
+
     def _trigger(self, stop_type: str | None) -> str:
         return STOP_TO_TOOBIT.get(str(stop_type or self.default_stop_type).upper(), STOP_TO_TOOBIT[self.default_stop_type])
 
-    async def order_params(self, *, symbol: str, qty, side: str, tradeSide: str | None = "OPEN", orderType: str = "MARKET",
-                           price=None, effect: str | None = None, clientId: str | None = None, positionId: str | None = None,
-                           tpPrice=None, tpStopType=None, tpOrderType=None, tpOrderPrice=None,
-                           slPrice=None, slStopType=None, slOrderType=None, slOrderPrice=None, reduceOnly=None, **_) -> dict:
-        """Bitunix-style place_order arguments -> Toobit POST /api/v1/futures/order parameters (in signing order)."""
-        c = await self.contract(symbol)
-        ot = str(orderType or "MARKET").upper()
-        if ot not in ("MARKET", "LIMIT"):
-            raise ValidationError("place_order", [f"orderType must be MARKET or LIMIT, got {orderType!r}"])
-        if ot == "LIMIT" and price is None:
-            raise ValidationError("place_order", ["LIMIT order needs price"])
-        p: dict[str, Any] = {"symbol": c["symbol"], "side": self._side(side, tradeSide, positionId),
-                             # docs: a market order is type LIMIT + priceType MARKET
-                             "type": "LIMIT", "quantity": await self.to_contracts(symbol, qty),
-                             "priceType": "MARKET" if ot == "MARKET" else "INPUT"}
-        if ot == "LIMIT":
-            p["price"] = _s(price)
-            eff = str(effect or "GTC").upper()
-            if eff not in EFFECTS:
-                raise ValidationError("place_order", [f"effect must be one of {sorted(EFFECTS)}"])
-            p["timeInForce"] = eff
-        p["newClientOrderId"] = clientId or ("ai" + uuid.uuid4().hex[:24])
+    def _attach_tpsl(self, p: dict, tpPrice=None, tpStopType=None, tpOrderType=None, tpOrderPrice=None,
+                     slPrice=None, slStopType=None, slOrderType=None, slOrderPrice=None) -> None:
         if tpPrice is not None:
             p["takeProfit"] = _s(tpPrice)
             p["tpTriggerBy"] = self._trigger(tpStopType)
@@ -627,63 +612,115 @@ class ToobitREST:
             p["slOrderType"] = str(slOrderType or "MARKET").upper()
             if p["slOrderType"] == "LIMIT":
                 p["slLimitPrice"] = _s(slOrderPrice if slOrderPrice is not None else slPrice)
+
+    async def order_params(self, *, symbol: str, qty, side: str, tradeSide: str | None = "OPEN", orderType: str = "MARKET",
+                           price=None, effect: str | None = None, clientId: str | None = None, positionId: str | None = None,
+                           tpPrice=None, tpStopType=None, tpOrderType=None, tpOrderPrice=None,
+                           slPrice=None, slStopType=None, slOrderType=None, slOrderPrice=None, reduceOnly=None, **_) -> dict:
+        """J-Rock place_order arguments -> Toobit v2 POST /api/v2/futures/order parameters."""
+        c = await self.contract(symbol)
+        ot = str(orderType or "MARKET").upper()
+        if ot not in ("MARKET", "LIMIT"):
+            raise ValidationError("place_order", [f"orderType must be MARKET or LIMIT, got {orderType!r}"])
+        if ot == "LIMIT" and price is None:
+            raise ValidationError("place_order", ["LIMIT order needs price"])
+        v2_side, pos_side = self._v2_sides(side, tradeSide, positionId)
+        p: dict[str, Any] = {"symbol": c["symbol"], "side": v2_side, "positionSide": pos_side, "type": ot,
+                             "quantity": await self.to_contracts(symbol, qty)}
+        if ot == "LIMIT":
+            p["price"] = _s(price)
+            eff = str(effect or "GTC").upper()
+            if eff not in EFFECTS:
+                raise ValidationError("place_order", [f"effect must be one of {sorted(EFFECTS)}"])
+            p["timeInForce"] = eff
+        p["newClientOrderId"] = clientId or ("ai" + uuid.uuid4().hex[:24])
+        opening = (v2_side, pos_side) in (("BUY", "LONG"), ("SELL", "SHORT"))
+        if opening:   # docs: closing orders do not create attached TP/SL orders
+            self._attach_tpsl(p, tpPrice, tpStopType, tpOrderType, tpOrderPrice, slPrice, slStopType, slOrderType, slOrderPrice)
+        elif tpPrice is not None or slPrice is not None:
+            raise ValidationError("place_order", ["Toobit attaches TP/SL to opening orders only; use set_tpsl on the position"])
         return p
 
     async def place_order(self, **kw) -> dict:
         p = await self.order_params(**kw)
-        res = await self._post("/api/v1/futures/order", p, key="place_order", client_id=p["newClientOrderId"])
+        res = await self._post(P_ORDER, p, key="place_order", client_id=p["newClientOrderId"])
         if isinstance(res, dict) and res.get("dry_run"):
             return res
+        res = res or {}
         return {"orderId": res.get("orderId"), "clientId": res.get("clientOrderId", p["newClientOrderId"]),
-                "status": res.get("status"), "toobitSide": p["side"], "contracts": p["quantity"]}
+                "status": res.get("status"), "side": p["side"], "positionSide": p["positionSide"], "contracts": p["quantity"]}
 
     async def batch_order(self, symbol: str, orderList: list[dict]) -> dict:
-        """Toobit batchOrders (max 10, same symbol) has no TP/SL fields: orders carrying TP/SL are placed one by one."""
+        """v2 batch-orders (JSON array body; elements carry no TP/SL fields): orders with TP/SL are placed one by one."""
         plain, single = [], []
         for o in orderList:
             (single if (o.get("tpPrice") is not None or o.get("slPrice") is not None) else plain).append(o)
         success, failure = [], []
         for i in range(0, len(plain), 10):
             items = [await self.order_params(symbol=symbol, **o) for o in plain[i:i + 10]]
-            res = await self.request("POST", "/api/v1/futures/batchOrders", body=items, signed=True, key="batch_order")
+            res = await self.request("POST", P_BATCH, body=items, signed=True, key="batch_order")
             if isinstance(res, dict) and res.get("dry_run"):
                 success += [{"dry_run": True, "order": it} for it in items]
                 continue
-            for it, r in zip(items, (res or {}).get("result", [])):
+            for it, r in zip(items, res or []):
+                r = r or {}
                 if int(r.get("code", 200)) == 200 and r.get("order"):
                     success.append({"orderId": r["order"].get("orderId"), "clientId": r["order"].get("clientOrderId")})
                 else:
-                    failure.append({"clientId": it["newClientOrderId"], "errorCode": r.get("code"), "errorMsg": r.get("msg")})
+                    failure.append({"clientId": it["newClientOrderId"], "errorCode": r.get("code"),
+                                    "errorMsg": r.get("msg") or ERROR_NAME(r.get("code"))})
         for o in single:
             try:
                 r = await self.place_order(symbol=symbol, **o)
                 success.append(r)
-            except BitunixAPIError as e:
+            except ExchangeAPIError as e:
                 failure.append({"clientId": o.get("clientId"), "errorCode": e.code, "errorMsg": e.msg})
         return {"successList": success, "failureList": failure}
 
     async def modify_order(self, orderId: str | None = None, clientId: str | None = None, qty=None, price=None,
                            symbol: str | None = None, **_) -> Any:
-        p: dict[str, Any] = {"orderId": orderId, "origClientOrderId": None if orderId else clientId, "type": "LIMIT"}
+        """v2 order/update: LIMIT orders only, new price and/or size."""
+        if not orderId and not clientId:
+            raise ValidationError("modify_order", ["give orderId or clientId"])
+        p: dict[str, Any] = {"orderId": orderId, "origClientOrderId": None if orderId else clientId}
         if qty is not None:
             if not symbol:
                 raise ValidationError("modify_order", ["give symbol together with qty (qty is converted to contracts)"])
             p["quantity"] = await self.to_contracts(symbol, qty)
         if price is not None:
-            p["priceType"], p["price"] = "INPUT", _s(price)
-        return await self._post("/api/v1/futures/order/update", p, key="modify_order")
+            p["price"] = _s(price)
+        if qty is None and price is None:
+            raise ValidationError("modify_order", ["give qty and/or price"])
+        res = await self._post(P_ORDER_UPDATE, p, key="modify_order")
+        if isinstance(res, dict) and not res.get("dry_run") and res.get("orderId"):
+            await self.contracts()
+            return await self._order_row(res)
+        return res
 
     async def get_order_detail(self, orderId: str | None = None, clientId: str | None = None, type: str | None = None) -> dict:
-        o = await self._get("/api/v1/futures/order", {"orderId": orderId, "origClientOrderId": None if orderId else clientId,
-                                                      "type": type}, signed=True, key="get_order_detail")
+        """One order by id. type STOP / STOP_PROFIT_LOSS (or an unknown regular id) reads the plan/TP-SL order instead."""
+        if not orderId and not clientId:
+            raise ValidationError("get_order_detail", ["give orderId or clientId"])
+        q = {"orderId": orderId, "origClientOrderId": None if orderId else clientId}
         await self.contracts()
+        if str(type or "").upper() in ("STOP", "STOP_MARKET", "STOP_PROFIT_LOSS", "PLAN", "TPSL", "ALGO"):
+            return await self._algo_row(await self._get(P_ALGO, q, signed=True, key="get_order_detail") or {})
+        try:
+            o = await self._get(P_ORDER, q, signed=True, key="get_order_detail")
+        except ExchangeAPIError as e:
+            if type or e.code not in NOT_FOUND:
+                raise
+            try:
+                return await self._algo_row(await self._get(P_ALGO, q, signed=True, key="get_order_detail") or {})
+            except ExchangeAPIError:
+                raise e from None
         return await self._order_row(o or {})
 
     async def get_pending_orders(self, symbol: str | None = None, orderId=None, clientId=None, limit: int | None = None,
                                  **_) -> dict:
         await self.contracts()
-        data = await self._get("/api/v1/futures/openOrders", {"symbol": to_toobit(symbol) if symbol else None,
-                                                              "type": "LIMIT", "limit": limit}, signed=True, key="get_pending_orders")
+        data = await self._get(P_OPEN_ORDERS, {"symbol": to_toobit(symbol) if symbol else None,
+                                               "limit": min(int(limit or PAGE_MAX), PAGE_MAX)}, signed=True, key="get_pending_orders")
         rows = [await self._order_row(o) for o in data or []]
         if orderId:
             rows = [r for r in rows if str(r["orderId"]) == str(orderId)]
@@ -692,13 +729,21 @@ class ToobitREST:
         return {"orderList": rows, "total": len(rows)}
 
     async def get_history_orders(self, symbol: str | None = None, startTime=None, endTime=None, limit: int | None = None,
-                                 orderId=None, type: str | None = None, **_) -> dict:
+                                 orderId=None, type: str | None = None, clientId=None, **_) -> dict:
+        """Regular history orders (v2 history-orders). type STOP = plan orders, STOP_PROFIT_LOSS = TP/SL (history-algo-orders)."""
         await self.contracts()
-        data = await self._get("/api/v1/futures/historyOrders", {"symbol": to_toobit(symbol) if symbol else None,
-                                                                 "orderId": orderId, "type": type, "startTime": startTime,
-                                                                 "endTime": endTime, "limit": limit}, signed=True,
-                               key="get_history_orders")
-        rows = [await self._order_row(o) for o in data or []]
+        q = {"symbol": to_toobit(symbol) if symbol else None, "startTime": startTime, "endTime": endTime,
+             "limit": min(int(limit), PAGE_MAX) if limit else None}
+        t = str(type or "").upper()
+        if t in ("STOP", "STOP_MARKET", "PLAN", "STOP_PROFIT_LOSS", "TPSL"):
+            q["stopCategory"] = "STOP_PROFIT_LOSS" if t in ("STOP_PROFIT_LOSS", "TPSL") else "STOP"
+            rows = [await self._algo_row(o) for o in await self._get(P_HISTORY_ALGO, q, signed=True, key="get_history_orders") or []]
+        else:
+            rows = [await self._order_row(o) for o in await self._get(P_HISTORY_ORDERS, q, signed=True, key="get_history_orders") or []]
+        if orderId:
+            rows = [r for r in rows if str(r["orderId"]) == str(orderId)]
+        if clientId:
+            rows = [r for r in rows if r.get("clientId") == clientId]
         return {"orderList": rows, "total": len(rows)}
 
     async def get_history_trades(self, symbol: str | None = None, startTime=None, endTime=None, limit: int | None = None,
@@ -706,47 +751,50 @@ class ToobitREST:
         if not symbol:
             raise ValidationError("get_history_trades", ["Toobit needs symbol for the trade list"])
         c = await self.contract(symbol)
-        data = await self._get("/api/v1/futures/userTrades", {"symbol": c["symbol"], "startTime": startTime, "endTime": endTime,
-                                                              "limit": limit}, signed=True, key="get_history_trades")
+        data = await self._get(P_USER_TRADES, {"symbol": c["symbol"], "startTime": startTime, "endTime": endTime,
+                                               "limit": min(int(limit), PAGE_MAX) if limit else None}, signed=True,
+                               key="get_history_trades")
         rows = []
         for t in data or []:
             if orderId and str(t.get("orderId")) != str(orderId):
                 continue
-            direction, _, trade_side = str(t.get("side", "")).partition("_")
+            side, pos_side = _row_sides(t)
             rows.append({"tradeId": t.get("id"), "orderId": t.get("orderId"), "symbol": from_toobit(t.get("symbol", "")),
                          "qty": await self.to_base(c["symbol"], t.get("qty") or 0), "price": t.get("price"),
-                         "side": direction, "tradeSide": trade_side, "fee": t.get("commission"),
-                         "realizedPNL": t.get("realizedPnl"), "roleType": "MAKER" if t.get("isMaker") else "TAKER",
-                         "ctime": t.get("time")})
+                         "side": side, "positionSide": pos_side, "tradeSide": _trade_side(side, pos_side),
+                         "fee": t.get("commission"), "feeCoin": t.get("commissionAsset"), "realizedPNL": t.get("realizedPnl"),
+                         "roleType": "MAKER" if t.get("isMaker") else "TAKER", "ctime": t.get("time")})
         return {"tradeList": rows, "total": len(rows)}
 
     async def cancel_orders(self, symbol: str | None = None, orderList: list[dict] | None = None) -> dict:
-        ids = [str(o.get("orderId")) for o in orderList or [] if o.get("orderId")]
-        cids = [o.get("clientId") for o in orderList or [] if not o.get("orderId") and o.get("clientId")]
+        """v2 DELETE /api/v2/futures/order, one call per order (v2 has no cancel-by-ids batch)."""
         success, failure = [], []
-        if ids:
-            res = await self._delete("/api/v1/futures/cancelOrderByIds", {"ids": ",".join(ids)}, key="cancel_orders")
-            failed = {str(r.get("orderId")): r.get("code") for r in (res or {}).get("result", []) or []} if isinstance(res, dict) else {}
-            for i in ids:
-                (failure.append({"orderId": i, "errorCode": failed[i]}) if i in failed else success.append({"orderId": i}))
-        for cid in cids:
+        for o in orderList or []:
+            oid, cid = o.get("orderId"), o.get("clientId")
+            if not oid and not cid:
+                continue
             try:
-                await self._delete("/api/v1/futures/order", {"origClientOrderId": cid, "type": "LIMIT"}, key="cancel_orders")
-                success.append({"clientId": cid})
-            except BitunixAPIError as e:
-                failure.append({"clientId": cid, "errorCode": e.code, "errorMsg": e.msg})
+                await self._delete(P_ORDER, {"orderId": oid, "origClientOrderId": None if oid else cid}, key="cancel_orders")
+                success.append({"orderId": oid} if oid else {"clientId": cid})
+            except ExchangeAPIError as e:
+                failure.append({"orderId": oid, "clientId": cid, "errorCode": e.code, "errorMsg": e.msg})
         return {"successList": success, "failureList": failure}
 
     async def cancel_all_orders(self, symbol: str | None = None) -> dict:
+        """v2 DELETE /api/v2/futures/batch-orders (symbol list, no side filter = both sides). Without a symbol: every
+        symbol that has open regular orders."""
         if symbol:
-            ts = to_toobit(symbol)
-            res = [await self._delete("/api/v1/futures/batchOrders", {"symbol": ts, "side": side}, key="cancel_all_orders")
-                   for side in ("BUY", "SELL")]
-            return {"symbol": from_toobit(ts), "result": res}
-        pending = (await self.get_pending_orders(limit=1000))["orderList"]
-        return await self.cancel_orders(orderList=[{"orderId": o["orderId"]} for o in pending])
+            syms = [to_toobit(x) for x in str(symbol).split(",") if x.strip()]
+        else:
+            pending = (await self.get_pending_orders(limit=PAGE_MAX))["orderList"]
+            syms = sorted({to_toobit(o["symbol"]) for o in pending if o.get("symbol")})
+            if not syms:
+                return {"result": "no open orders"}
+        res = await self._delete(P_BATCH, {"symbol": ",".join(syms)}, key="cancel_all_orders")
+        return {"symbols": [from_toobit(x) for x in syms], "result": res}
 
     async def flash_close_position(self, positionId: str, clientId: str | None = None) -> Any:
+        """v1 flashClose (no v2 equivalent): cancels the position's pending orders, then closes it at market."""
         sym, side = _parse_pid(positionId)
         return await self._post("/api/v1/futures/flashClose", {"symbol": to_toobit(sym), "side": side, "clientOrderId": clientId},
                                 key="flash_close_position")
@@ -757,49 +805,138 @@ class ToobitREST:
             out.append({"positionId": p["positionId"], "result": await self.flash_close_position(p["positionId"])})
         return out
 
-    # ================================================================== TP/SL
-    async def _tpsl_row(self, o: dict) -> dict:
-        ot = str(o.get("orderType") or o.get("planOrderType") or "")
-        sym = from_toobit(o.get("symbol", ""))
-        side = "LONG" if "_LONG_" in ot else "SHORT" if "_SHORT_" in ot else None
+    # ================================================================== plan orders (v2 algo-order STOP / STOP_MARKET)
+    async def place_plan_order(self, symbol: str, side: str, qty, triggerPrice, tradeSide: str | None = "OPEN",
+                               positionId: str | None = None, orderType: str = "MARKET", price=None, effect: str | None = None,
+                               stopType: str | None = None, clientId: str | None = None, tpPrice=None, tpStopType=None,
+                               tpOrderType=None, tpOrderPrice=None, slPrice=None, slStopType=None, slOrderType=None,
+                               slOrderPrice=None) -> Any:
+        """Conditional order: when the trigger price is hit, a MARKET (STOP_MARKET) or LIMIT (STOP) order is sent.
+        tradeSide CLOSE + side = the position's direction (like place_order) makes a conditional close of a fixed qty."""
+        c = await self.contract(symbol)
+        ot = str(orderType or "MARKET").upper()
+        if ot not in ("MARKET", "LIMIT"):
+            raise ValidationError("place_plan_order", [f"orderType must be MARKET or LIMIT, got {orderType!r}"])
+        if ot == "LIMIT" and price is None:
+            raise ValidationError("place_plan_order", ["LIMIT plan order needs price (limit price after the trigger)"])
+        if triggerPrice is None or D(triggerPrice) <= 0:
+            raise ValidationError("place_plan_order", ["triggerPrice must be > 0"])
+        v2_side, pos_side = self._v2_sides(side, tradeSide, positionId)
+        p: dict[str, Any] = {"symbol": c["symbol"], "side": v2_side, "positionSide": pos_side,
+                             "type": "STOP" if ot == "LIMIT" else "STOP_MARKET", "quantity": await self.to_contracts(symbol, qty),
+                             "stopPrice": _s(triggerPrice), "triggerBy": self._trigger(stopType)}
+        if ot == "LIMIT":
+            p["price"] = _s(price)
+            eff = str(effect or "GTC").upper()
+            if eff not in EFFECTS:
+                raise ValidationError("place_plan_order", [f"effect must be one of {sorted(EFFECTS)}"])
+            p["timeInForce"] = eff
+        p["newClientOrderId"] = clientId or ("ap" + uuid.uuid4().hex[:24])
+        if (v2_side, pos_side) in (("BUY", "LONG"), ("SELL", "SHORT")):
+            self._attach_tpsl(p, tpPrice, tpStopType, tpOrderType, tpOrderPrice, slPrice, slStopType, slOrderType, slOrderPrice)
+        res = await self._post(P_ALGO, p, key="place_plan_order", client_id=p["newClientOrderId"])
+        if isinstance(res, dict) and not res.get("dry_run") and res.get("orderId"):
+            return await self._algo_row(res)
+        return res
+
+    async def get_pending_plan_orders(self, symbol: str | None = None, limit: int | None = None, **_) -> list[dict]:
+        await self.contracts()
+        data = await self._get(P_OPEN_ALGO, {"symbol": to_toobit(symbol) if symbol else None, "stopCategory": "STOP",
+                                             "limit": min(int(limit or PAGE_MAX), PAGE_MAX)}, signed=True,
+                               key="get_pending_plan_orders")
+        return [await self._algo_row(o) for o in data or []]
+
+    async def modify_plan_order(self, orderId: str, triggerPrice=None, price=None, qty=None, orderType: str | None = None,
+                                stopType: str | None = None, symbol: str | None = None, clientId: str | None = None) -> Any:
+        """v2 algo-order/update type=STOP. The update cancels the old plan order and creates a replacement with a NEW orderId."""
+        p: dict[str, Any] = {"type": "STOP", "orderId": orderId, "newClientOrderId": clientId or ("ap" + uuid.uuid4().hex[:24])}
+        if qty is not None:
+            if not symbol:
+                raise ValidationError("modify_plan_order", ["give symbol together with qty (qty is converted to contracts)"])
+            p["quantity"] = await self.to_contracts(symbol, qty)
+        if orderType:
+            p["executionType"] = str(orderType).upper()
+        if price is not None:
+            p["price"] = _s(price)
+        if triggerPrice is not None:
+            p["stopPrice"] = _s(triggerPrice)
+        if stopType:
+            p["triggerBy"] = self._trigger(stopType)
+        if len(p) <= 3:
+            raise ValidationError("modify_plan_order", ["give triggerPrice, price, qty, orderType and/or stopType"])
+        res = await self._post(P_ALGO_UPDATE, p, key="modify_plan_order")
+        if isinstance(res, dict) and not res.get("dry_run") and res.get("orderId"):
+            await self.contracts()
+            return await self._algo_row(res)
+        return res
+
+    async def cancel_plan_order(self, orderId: str, symbol: str | None = None) -> Any:
+        return await self._delete(P_ALGO, {"orderId": orderId}, key="cancel_plan_order")
+
+    # ================================================================== TP/SL (v2 algo orders, created with v1 trading-stop)
+    async def _algo_row(self, o: dict) -> dict:
+        """v2 algo order (plan STOP/STOP_MARKET or TP/SL STOP_PROFIT_LOSS[_MARKET]) -> J-Rock row.
+        TP/SL rows carry tpPrice/slPrice etc. like a position TP/SL; tpQty/slQty = None means the whole position."""
+        ts = o.get("symbol", "")
+        sym = from_toobit(ts)
+        side, pos_side = _row_sides(o)
+        otype = str(o.get("type") or "")
+        stop_kind = str(o.get("stopOrderType") or "")
+        legacy = str(o.get("orderType") or o.get("planOrderType") or "")   # v1 shape (STOP_LONG_LOSS ...), just in case
+        if not stop_kind and legacy:
+            stop_kind = "TAKE_PROFIT" if legacy.endswith("_PROFIT") else "STOP_LOSS" if legacy.endswith("_LOSS") else ""
+            pos_side = pos_side or ("LONG" if "_LONG_" in legacy else "SHORT" if "_SHORT_" in legacy else None)
         qty = D(o.get("origQty") or 0)
-        q = None if qty == 0 else await self.to_base(o["symbol"], qty)
+        q = None if qty == 0 else await self._conv(ts, qty)
         trig = STOP_FROM_TOOBIT.get(o.get("triggerBy", ""), o.get("triggerBy"))
-        otype = "LIMIT" if D(o.get("price") or 0) > 0 else "MARKET"
+        exec_type = "MARKET" if otype.endswith("_MARKET") or D(o.get("price") or 0) == 0 else "LIMIT"
+        trailing = str(o.get("stopType") or "") == "TRAILING_STOP" or int(o.get("triggerType") or 0) == 1
         row = {"id": o.get("orderId"), "orderId": o.get("orderId"), "clientId": o.get("clientOrderId"), "symbol": sym,
-               "positionId": f"{sym}:{side}" if side else None, "side": side, "status": o.get("status"),
+               "positionId": f"{sym}:{pos_side}" if pos_side else None, "side": pos_side, "orderSide": side,
+               "status": o.get("status"), "kind": "TPSL" if stop_kind else "PLAN", "toobitType": otype,
+               "stopOrderType": stop_kind or None, "trailing": trailing, "ctime": o.get("time"),
                "tpPrice": None, "tpStopType": None, "tpOrderType": None, "tpOrderPrice": None, "tpQty": None,
-               "slPrice": None, "slStopType": None, "slOrderType": None, "slOrderPrice": None, "slQty": None,
-               "ctime": o.get("time"), "toobitOrderType": ot, "trailing": int(o.get("triggerType") or 0) == 1}
-        leg = "tp" if ot.endswith("_PROFIT") else "sl" if ot.endswith("_LOSS") else None
-        if leg:
-            row.update({f"{leg}Price": o.get("stopPrice"), f"{leg}StopType": trig, f"{leg}OrderType": otype,
-                        f"{leg}OrderPrice": o.get("price") if otype == "LIMIT" else None, f"{leg}Qty": q})
+               "slPrice": None, "slStopType": None, "slOrderType": None, "slOrderPrice": None, "slQty": None}
+        if stop_kind:
+            leg = "tp" if stop_kind == "TAKE_PROFIT" else "sl"
+            row.update({f"{leg}Price": o.get("stopPrice"), f"{leg}StopType": trig, f"{leg}OrderType": exec_type,
+                        f"{leg}OrderPrice": o.get("price") if exec_type == "LIMIT" else None, f"{leg}Qty": q})
+            if trailing:
+                row.update({"activePrice": o.get("activePrice"), "fallbackType": o.get("fallbackType"),
+                            "fallbackQuantity": o.get("fallbackQuantity"), "activeStatus": o.get("activeStatus")})
+        else:
+            row.update({"triggerPrice": o.get("stopPrice"), "stopType": trig, "orderType": exec_type,
+                        "price": o.get("price") if exec_type == "LIMIT" else None, "qty": q,
+                        "tradeSide": _trade_side(side, pos_side), "leverage": o.get("leverage")})
         return row
+
+    _tpsl_row = _algo_row
 
     async def get_pending_tpsl_orders(self, symbol: str | None = None, positionId: str | None = None, side: str | None = None,
                                       limit: int | None = None, **_) -> list[dict]:
         if positionId:
             symbol, side = _parse_pid(positionId)
         await self.contracts()
-        data = await self._get("/api/v1/futures/openOrders", {"symbol": to_toobit(symbol) if symbol else None,
-                                                              "type": "STOP_PROFIT_LOSS", "limit": limit}, signed=True,
+        data = await self._get(P_OPEN_ALGO, {"symbol": to_toobit(symbol) if symbol else None, "stopCategory": "STOP_PROFIT_LOSS",
+                                             "limit": min(int(limit or PAGE_MAX), PAGE_MAX)}, signed=True,
                                key="get_pending_tpsl_orders")
-        rows = [await self._tpsl_row(o) for o in data or [] if str(o.get("orderType", "")).startswith("STOP_")
-                and o.get("orderType") != "STOP_COMMON"]
+        rows = [await self._algo_row(o) for o in data or []]
+        rows = [r for r in rows if r["kind"] == "TPSL"]
         if side:
             rows = [r for r in rows if r["side"] == _pos_side(side)]
         return rows
 
     async def get_history_tpsl_orders(self, symbol: str | None = None, startTime=None, endTime=None, limit=None, **_) -> list[dict]:
         await self.contracts()
-        data = await self._get("/api/v1/futures/historyOrders", {"symbol": to_toobit(symbol) if symbol else None, "type": "STOP",
-                                                                 "startTime": startTime, "endTime": endTime, "limit": limit},
+        data = await self._get(P_HISTORY_ALGO, {"symbol": to_toobit(symbol) if symbol else None, "stopCategory": "STOP_PROFIT_LOSS",
+                                                "startTime": startTime, "endTime": endTime,
+                                                "limit": min(int(limit), PAGE_MAX) if limit else None},
                                signed=True, key="get_history_tpsl_orders")
-        return [await self._tpsl_row(o) for o in data or [] if str(o.get("orderType", "")).endswith(("_PROFIT", "_LOSS"))]
+        return [await self._algo_row(o) for o in data or []]
 
     async def _trading_stop(self, symbol: str, side: str, *, tp=None, tp_type=None, tp_size=None, sl=None, sl_type=None,
                             sl_size=None, key: str) -> Any:
+        """v1 POST /api/v1/futures/position/trading-stop: the only way to CREATE a position TP/SL (no v2 endpoint)."""
         if tp is None and sl is None:
             raise ValidationError(key, ["give tpPrice and/or slPrice"])
         p: dict[str, Any] = {"symbol": to_toobit(symbol), "side": _pos_side(side)}
@@ -813,30 +950,60 @@ class ToobitREST:
             p["slTriggerBy"] = self._trigger(sl_type)
             if sl_size is not None:
                 p["slSize"] = await self.to_contracts(symbol, sl_size)
-        return await self._post("/api/v1/futures/position/trading-stop", p, key=key)
+        return await self._post(P_TRADING_STOP, p, key=key)
 
     async def place_position_tpsl_order(self, symbol: str, positionId: str, tpPrice=None, tpStopType=None, slPrice=None,
                                         slStopType=None) -> Any:
-        """Whole-position TP/SL (Toobit trading-stop without tpSize/slSize = full position)."""
+        """Whole-position TP/SL (trading-stop without tpSize/slSize = full position)."""
         sym, side = _parse_pid(positionId)
         return await self._trading_stop(symbol or sym, side, tp=tpPrice, tp_type=tpStopType, sl=slPrice, sl_type=slStopType,
                                         key="place_position_tpsl_order")
 
+    async def _update_tpsl(self, orderId: str, *, price=None, stop_type=None, qty_contracts=None, order_type=None,
+                           order_price=None, key: str) -> Any:
+        """v2 algo-order/update type=STOP_PROFIT_LOSS. Quantity omitted = unchanged (an explicit 0 would mean the whole
+        position, so it is never sent implicitly). The update replaces the order: the answer carries the NEW orderId."""
+        p: dict[str, Any] = {"type": "STOP_PROFIT_LOSS", "orderId": orderId}
+        if qty_contracts is not None:
+            p["quantity"] = qty_contracts
+        if order_type:
+            ot = str(order_type).upper()
+            if ot not in ("MARKET", "LIMIT"):
+                raise ValidationError(key, [f"order type must be MARKET or LIMIT, got {order_type!r}"])
+            p["executionType"] = ot
+            if ot == "LIMIT":
+                if order_price is None:
+                    raise ValidationError(key, ["a LIMIT TP/SL needs its order price (tpOrderPrice / slOrderPrice)"])
+                p["price"] = _s(order_price)
+        if price is not None:
+            p["stopPrice"] = _s(price)
+            p["triggerBy"] = self._trigger(stop_type)
+        elif stop_type:
+            p["triggerBy"] = self._trigger(stop_type)
+        if len(p) <= 2:
+            raise ValidationError(key, ["nothing to change"])
+        return await self._post(P_ALGO_UPDATE, p, key=key)
+
     async def modify_position_tpsl_order(self, symbol: str, positionId: str, tpPrice=None, tpStopType=None, slPrice=None,
                                          slStopType=None) -> dict:
-        """Change the whole-position TP and/or SL: an existing full-position leg is amended (order/update), a missing leg is
-        placed with trading-stop. One SL and one TP per position, never a duplicate."""
+        """Change the whole-position TP and/or SL: an existing full-position leg is amended (v2 algo-order/update), a missing
+        leg is placed with trading-stop. One SL and one TP per position, never a duplicate."""
         sym, side = _parse_pid(positionId)
-        existing = [o for o in await self.get_pending_tpsl_orders(positionId=positionId) if not o["tpQty"] and not o["slQty"]]
+        pending = [o for o in await self.get_pending_tpsl_orders(positionId=positionId) if not o["trailing"]]
+        full_qty = None
+        if any(o["tpQty"] or o["slQty"] for o in pending):
+            pos = await self.get_pending_positions(positionId=positionId)
+            full_qty = D(pos[0]["qty"]) if pos else None
+        # whole-position legs: origQty 0, or a fixed qty that covers the whole position (e.g. the SL attached to the
+        # opening order), so amending it never leaves a second SL line next to a new one
+        existing = [o for o in pending if covers_position(o, full_qty)]
         out: dict[str, Any] = {}
         for leg, price, stype in (("tp", tpPrice, tpStopType), ("sl", slPrice, slStopType)):
             if price is None:
                 continue
             cur = next((o for o in existing if o.get(f"{leg}Price") is not None), None)
             if cur:
-                out[leg] = await self._post("/api/v1/futures/order/update", {
-                    "orderId": cur["orderId"], "type": "STOP_PROFIT_LOSS", "stopPrice": _s(price),
-                    "triggerBy": self._trigger(stype)}, key="modify_position_tpsl_order")
+                out[leg] = await self._update_tpsl(cur["orderId"], price=price, stop_type=stype, key="modify_position_tpsl_order")
             else:
                 kw = {"tp": price, "tp_type": stype} if leg == "tp" else {"sl": price, "sl_type": stype}
                 out[leg] = await self._trading_stop(symbol or sym, side, key="modify_position_tpsl_order", **kw)
@@ -847,31 +1014,47 @@ class ToobitREST:
     async def place_tpsl_order(self, symbol: str, positionId: str, tpPrice=None, tpStopType=None, tpOrderType=None,
                                tpOrderPrice=None, tpQty=None, slPrice=None, slStopType=None, slOrderType=None,
                                slOrderPrice=None, slQty=None) -> Any:
-        """Partial TP/SL (Toobit trading-stop with tpSize/slSize in contracts). Toobit's trading-stop has no limit price,
-        so LIMIT TP/SL orders are rejected here instead of silently becoming market orders."""
+        """Partial TP/SL (trading-stop with tpSize/slSize in contracts). trading-stop creates market-trigger orders and
+        returns no orderId, so LIMIT TP/SL is rejected here instead of silently becoming market; to switch an existing TP/SL
+        to LIMIT, call modify_tpsl_order with tpOrderType/slOrderType LIMIT and the order price."""
         if str(tpOrderType or "MARKET").upper() == "LIMIT" or str(slOrderType or "MARKET").upper() == "LIMIT":
-            raise ValidationError("place_tpsl_order", ["Toobit position TP/SL (trading-stop) triggers market orders only; "
-                                                       "use tpOrderType/slOrderType MARKET"])
+            raise ValidationError("place_tpsl_order", ["Toobit creates position TP/SL (trading-stop) as market-trigger orders; "
+                                                       "place with tpOrderType/slOrderType MARKET, then modify_tpsl_order "
+                                                       "with LIMIT + order price if a limit is needed"])
         sym, side = _parse_pid(positionId)
         return await self._trading_stop(symbol or sym, side, tp=tpPrice, tp_type=tpStopType, tp_size=tpQty, sl=slPrice,
                                         sl_type=slStopType, sl_size=slQty, key="place_tpsl_order")
 
     async def modify_tpsl_order(self, orderId: str, tpPrice=None, tpStopType=None, slPrice=None, slStopType=None,
-                                tpQty=None, slQty=None, symbol: str | None = None, **_) -> Any:
-        """Toobit TP and SL are separate orders: amend the one orderId names (give tpPrice for a TP order, slPrice for an SL)."""
-        price, stype, qty = (tpPrice, tpStopType, tpQty) if tpPrice is not None else (slPrice, slStopType, slQty)
-        if price is None:
-            raise ValidationError("modify_tpsl_order", ["give tpPrice (TP order) or slPrice (SL order)"])
-        p: dict[str, Any] = {"orderId": orderId, "type": "STOP_PROFIT_LOSS", "stopPrice": _s(price),
-                             "triggerBy": self._trigger(stype)}
+                                tpQty=None, slQty=None, tpOrderType=None, tpOrderPrice=None, slOrderType=None,
+                                slOrderPrice=None, symbol: str | None = None, **_) -> Any:
+        """Toobit TP and SL are separate orders: amend the one orderId names (tp* fields for a TP order, sl* for an SL).
+        The update replaces the order; the answer carries the NEW orderId."""
+        tp_given = any(v is not None for v in (tpPrice, tpQty, tpOrderType, tpOrderPrice))
+        price, stype, qty, otype, oprice = ((tpPrice, tpStopType, tpQty, tpOrderType, tpOrderPrice) if tp_given else
+                                            (slPrice, slStopType, slQty, slOrderType, slOrderPrice))
+        qc = None
         if qty is not None:
             if not symbol:
                 raise ValidationError("modify_tpsl_order", ["give symbol together with a qty (converted to contracts)"])
-            p["quantity"] = await self.to_contracts(symbol, qty)
-        return await self._post("/api/v1/futures/order/update", p, key="modify_tpsl_order")
+            qc = await self.to_contracts(symbol, qty)
+        res = await self._update_tpsl(orderId, price=price, stop_type=stype, qty_contracts=qc, order_type=otype,
+                                      order_price=oprice, key="modify_tpsl_order")
+        if isinstance(res, dict) and not res.get("dry_run") and res.get("orderId"):
+            await self.contracts()
+            return await self._algo_row(res)
+        return res
 
     async def cancel_tpsl_order(self, orderId: str, symbol: str | None = None) -> Any:
-        return await self._delete("/api/v1/futures/order", {"orderId": orderId, "type": "STOP"}, key="cancel_tpsl_order")
+        return await self._delete(P_ALGO, {"orderId": orderId}, key="cancel_tpsl_order")
+
+    async def cancel_all_tpsl_orders(self, symbol: str) -> Any:
+        """v2 batch-cancel-algo-orders stopCategory=STOP_PROFIT_LOSS for the symbol(s)."""
+        syms = ",".join(to_toobit(x) for x in str(symbol).split(",") if x.strip())
+        if not syms:
+            raise ValidationError("cancel_all_tpsl_orders", ["give symbol"])
+        return await self._delete(P_BATCH_CANCEL_ALGO, {"symbol": syms, "stopCategory": "STOP_PROFIT_LOSS"},
+                                  key="cancel_all_tpsl_orders")
 
     # ================================================================== user data stream
     async def create_listen_key(self) -> str:
@@ -894,20 +1077,17 @@ class ToobitREST:
                  "modify_order", "get_order_detail", "get_pending_orders", "get_history_orders", "get_history_trades",
                  "cancel_orders", "cancel_all_orders", "flash_close_position", "close_all_position", "get_pending_tpsl_orders",
                  "get_history_tpsl_orders", "place_position_tpsl_order", "modify_position_tpsl_order", "place_tpsl_order",
-                 "modify_tpsl_order", "cancel_tpsl_order")
+                 "modify_tpsl_order", "cancel_tpsl_order", "cancel_all_tpsl_orders", "place_plan_order",
+                 "get_pending_plan_orders", "modify_plan_order", "cancel_plan_order")
 
     async def call(self, key: str, params: dict | None = None) -> Any:
         if key not in self.SUPPORTED:
-            raise ValidationError(key, [f"{key} has no Toobit equivalent; use raw_request with a Toobit path"])
+            raise ValidationError(key, [f"{key} is not a J-Rock Toobit call; use raw_request with a Toobit path"])
         params = {k: v for k, v in (params or {}).items() if v is not None}
         return await getattr(self, key)(**params)
 
 
 # ---------------------------------------------------------------------- helpers
-async def _aw(v):
-    return v
-
-
 def _pos_side(side: str) -> str:
     s = str(side or "").upper()
     if s in ("LONG", "BUY"):
@@ -925,12 +1105,39 @@ def _parse_pid(position_id: str | None) -> tuple[str, str]:
     return sym, _pos_side(side)
 
 
-def _position_side_of(toobit_side: str) -> str | None:
-    return {"BUY_OPEN": "LONG", "SELL_CLOSE": "LONG", "SELL_OPEN": "SHORT", "BUY_CLOSE": "SHORT"}.get(toobit_side)
+def covers_position(o: dict, position_qty) -> bool:
+    """A TP/SL row acts on the whole position: no qty (Toobit origQty 0) or a qty >= the position size."""
+    q = o.get("tpQty") or o.get("slQty")
+    if not q:
+        return True
+    return position_qty is not None and D(q) >= D(position_qty)
+
+
+def _row_sides(o: dict) -> tuple[str | None, str | None]:
+    """(side BUY/SELL, positionSide LONG/SHORT) of a v2 row; a v1 combined side (SELL_CLOSE) is split too."""
+    side = str(o.get("side") or "").upper()
+    if side in V1_TO_V2_SIDE:
+        return V1_TO_V2_SIDE[side]
+    pos = str(o.get("positionSide") or "").upper() or None
+    return (side or None), pos
+
+
+def _trade_side(side: str | None, pos_side: str | None) -> str | None:
+    if not side or not pos_side:
+        return None
+    return "OPEN" if (side, pos_side) in (("BUY", "LONG"), ("SELL", "SHORT")) else "CLOSE"
+
+
+def ERROR_NAME(code) -> str:
+    from ..errors import ERROR_CODES
+    try:
+        return ERROR_CODES.get(int(code), "")
+    except (TypeError, ValueError):
+        return ""
 
 
 def _funding_fields(f: dict) -> dict:
-    """Toobit returns the funding rate as a plain fraction; J-Rock's get_funding_rate convention (from Bitunix) is percent
+    """Toobit returns the funding rate as a plain fraction; J-Rock's get_funding_rate convention is percent
     units, so fundingRate = fraction x 100 and the raw fraction is kept in fundingRateFraction."""
     rate = f.get("rate")
     period = str(f.get("period") or "")

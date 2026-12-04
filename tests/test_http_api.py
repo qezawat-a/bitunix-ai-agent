@@ -8,9 +8,9 @@ from tests.fake_exchange import FakeExchange
 
 
 def test_http_api_end_to_end():
-    fx = FakeExchange("HEDGE")
+    fx = FakeExchange()
     a = Agent(Settings(db_path=":memory:", api_token="tok", dry_run=False, confirm_trades="always",
-                       bitunix_api_key="K", bitunix_secret_key="S", llm_api_key=""))
+                       toobit_api_key="K", toobit_api_secret="S", llm_api_key=""))
     a.rest._http = httpx.AsyncClient(transport=httpx.MockTransport(fx))
     H = {"Authorization": "Bearer tok"}
     with TestClient(build_app(a)) as c:

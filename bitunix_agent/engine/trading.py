@@ -17,15 +17,13 @@ from decimal import Decimal
 from typing import Any
 
 from ..config import Settings
-from ..exchange.errors import BitunixAPIError
-from ..exchange.rest import BitunixREST
-from ..exchange.symbols import D, SymbolCache, normalize_symbol
-from ..exchange.validation import fmt_decimal
-from ..exchange.ws import BitunixWS
+from ..exchange.errors import ExchangeAPIError
+from ..exchange.symbols import D, SymbolCache, fmt_decimal, normalize_symbol
+from ..exchange.toobit.rest import covers_position
 from . import indicators
 from .risk import RiskManager
 
-log = logging.getLogger("bitunix.engine")
+log = logging.getLogger("jrock.engine")
 
 LONG_ALIASES = {"LONG", "BUY", "BULL", "UP", "L"}
 SHORT_ALIASES = {"SHORT", "SELL", "BEAR", "DOWN", "S"}
@@ -50,16 +48,15 @@ def pos_direction(pos: dict) -> str:
 
 
 class TradingEngine:
-    def __init__(self, rest: BitunixREST, ws: BitunixWS | None, settings: Settings, risk: RiskManager | None = None):
+    def __init__(self, rest: Any, ws: Any | None, settings: Settings, risk: RiskManager | None = None):
         self.rest = rest
         self.ws = ws
         self.s = settings
         self.symbols = SymbolCache(rest)
         self.risk = risk or RiskManager(settings)
-        # TP/SL trigger used when a call names none: Bitunix keeps MARK_PRICE (unchanged); the Toobit client sets its own
-        # (TOOBIT_TPSL_STOP_TYPE, default LAST_PRICE).
+        # TP/SL trigger used when a call names none: the Toobit client's TOOBIT_TPSL_STOP_TYPE (default LAST_PRICE).
         dst = getattr(rest, "default_stop_type", None)
-        self.default_stop_type = dst if isinstance(dst, str) and dst else "MARK_PRICE"
+        self.default_stop_type = dst if isinstance(dst, str) and dst else "LAST_PRICE"
 
     # ------------------------------------------------------------------ reads
     async def account(self) -> dict:
@@ -351,7 +348,7 @@ class TradingEngine:
             return await self.set_tp_ladder(symbol=symbol, prices=list(take_profit), side=side, position_id=position_id,
                                             tp_stop_type=tp_stop_type, stop_loss=stop_loss, sl_stop_type=sl_stop_type)
         if take_profit is None and stop_loss is None:
-            return {"ok": False, "problems": ["give take_profit and/or stop_loss (30006)"]}
+            return {"ok": False, "problems": ["give take_profit and/or stop_loss"]}
         pos = await self.find_position(symbol, side, position_id)
         if not pos:
             return {"ok": False, "problems": [f"no open position on {symbol}"], "hint": "TP/SL needs a positionId; open the position first or attach tp/sl to the order."}
@@ -367,23 +364,17 @@ class TradingEngine:
             tp_order_type.upper() == "LIMIT" or sl_order_type.upper() == "LIMIT"
         if not partial:
             existing = [o for o in (await self.rest.get_pending_tpsl_orders(symbol=symbol, positionId=pid) or [])
-                        if not o.get("tpQty") and not o.get("slQty")]
+                        if not o.get("trailing") and covers_position(o, pos.get("qty"))]
             args = {"symbol": symbol, "positionId": pid}
             if tp is not None:
                 args.update(tpPrice=tp, tpStopType=tp_stop_type)
             if sl is not None:
                 args.update(slPrice=sl, slStopType=sl_stop_type)
-            try:
-                if existing:
-                    res = await self.rest.modify_position_tpsl_order(**args)
-                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
-                res = await self.rest.place_position_tpsl_order(**args)
-                return {"ok": True, "method": "place_position_tpsl_order", "result": res}
-            except BitunixAPIError as e:
-                if not existing and e.code in (10002, 30011, 40004):
-                    res = await self.rest.modify_position_tpsl_order(**args)  # one position TP/SL per position: modify it
-                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
-                raise
+            if existing:   # one whole-position TP/SL per position: amend it (a missing leg is added by the client)
+                res = await self.rest.modify_position_tpsl_order(**args)
+                return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
+            res = await self.rest.place_position_tpsl_order(**args)
+            return {"ok": True, "method": "place_position_tpsl_order", "result": res}
         q = D(qty) if qty is not None else D(pos["qty"]) * D(percent if percent is not None else 100) / 100
         q = min(rules.round_qty(q), D(pos["qty"]))
         args = {"symbol": symbol, "positionId": pid}
@@ -460,7 +451,7 @@ class TradingEngine:
                 res = await self.rest.place_tpsl_order(symbol=symbol, positionId=pid, tpPrice=tp, tpStopType=tp_stop_type,
                                                        tpOrderType="MARKET", tpQty=fmt_decimal(q))
                 placed.append({"tp": str(tp), "qty": fmt_decimal(q), "result": res})
-            except BitunixAPIError as e:
+            except ExchangeAPIError as e:
                 errors.append({"tp": str(tp), "qty": fmt_decimal(q), "error": str(e)})
         sl_res = None
         if stop_loss is not None:

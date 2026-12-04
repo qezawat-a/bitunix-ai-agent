@@ -11,7 +11,7 @@ from ..exchange.symbols import D, normalize_symbol
 from ..storage.db import DB
 from .trading import TradingEngine
 
-log = logging.getLogger("bitunix.monitor")
+log = logging.getLogger("jrock.monitor")
 Notify = Callable[[str, str], Awaitable[None]]   # (chat_id, text)
 
 
@@ -126,7 +126,7 @@ class Monitor:
         """Code-side GUARD for every open position, without the LLM (so it keeps working when the LLM is rate-limited):
         ROI >= AUTO_GUARD_BE_ROI -> stop to breakeven (never loosens an existing stop);
         ROI >= AUTO_GUARD_TRAIL_ROI -> trailing stop with AUTO_GUARD_TRAIL_CALLBACK %.
-        ROI = unrealizedPNL / margin x 100 (what the Bitunix app shows). Settings are read live, so `set AUTO_GUARD=false` turns it off."""
+        ROI = unrealizedPNL / margin x 100 (what the exchange app shows). Settings are read live, so `set AUTO_GUARD=false` turns it off."""
         while True:
             try:
                 if _env_bool("AUTO_GUARD", True):
@@ -271,7 +271,7 @@ def position_leverage(p: dict) -> float:
 
 
 def position_roi(p: dict) -> float | None:
-    """ROI % as the Bitunix app shows it: unrealizedPNL / margin x 100."""
+    """ROI % as the exchange app shows it: unrealizedPNL / margin x 100."""
     try:
         m = float(p.get("margin") or 0)
         if m > 0:
