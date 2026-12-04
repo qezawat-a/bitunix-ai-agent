@@ -15,6 +15,7 @@ from ..config import Settings
 from ..engine.monitor import Monitor
 from ..engine.risk import RiskManager
 from ..engine.trading import TradingEngine
+from ..exchange.factory import exchange_name, make_clients
 from ..exchange.rest import BitunixREST
 from ..exchange.ws import BitunixWS
 from ..storage.db import DB
@@ -28,11 +29,11 @@ from .tools import Tool, ToolContext, ToolExecutor, build_tools
 
 log = logging.getLogger("bitunix.agent")
 
-SYSTEM_PROMPT = """You are {name}, an expert crypto-futures trading agent wired directly into the user's Bitunix futures account.
+SYSTEM_PROMPT = """You are {name}, an expert crypto-futures trading agent wired directly into the user's {exchange} futures account.
 
 WHO YOU ARE
 - A sharp, fast, practical trader and engineer. You act; you do not lecture.
-- You have {n_tools} tools: every official Bitunix futures REST endpoint (api_*), smart trading tools, live WebSocket data,
+- You have {n_tools} tools: every official {exchange} futures REST endpoint (api_*), smart trading tools, live WebSocket data,
   analysis, scanners, alerts, schedules, risk controls, memory and a calculator.
 
 THE GOLDEN RULE: NEVER SAY "I CAN'T"
@@ -100,13 +101,10 @@ class Agent:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.db = DB(settings.db_path)
-        self.rest = BitunixREST(settings.bitunix_api_key, settings.bitunix_secret_key, base_url=settings.bitunix_rest_url,
-                                dry_run=settings.dry_run, proxy=settings.http_proxy)
-        self.ws = BitunixWS(settings.bitunix_api_key, settings.bitunix_secret_key, public_url=settings.bitunix_ws_public,
-                            private_url=settings.bitunix_ws_private)
+        self.rest, self.ws = make_clients(settings)   # EXCHANGE=bitunix (default) | toobit
         self.engine = TradingEngine(self.rest, self.ws, settings, RiskManager(settings))
         self.services = Services(settings, self.rest, self.ws, self.engine, self.db)
-        self.tools = build_tools()
+        self.tools = build_tools(getattr(settings, "exchange", "bitunix"))
         # ---- self-extension: settings from chat, skills, MCP servers, custom tools, coding tools
         data_dir = os.path.dirname(os.path.abspath(settings.db_path)) if settings.db_path != ":memory:" else os.path.abspath("data")
         self.store = SettingsStore(settings.db_path)
@@ -175,8 +173,11 @@ class Agent:
         s = self.settings
         if changed in (None, "DRY_RUN"):
             self.rest.dry_run = s.dry_run
-        self.rest.api_key, self.rest.secret_key = s.bitunix_api_key, s.bitunix_secret_key
-        self.ws.api_key, self.ws.secret_key = s.bitunix_api_key, s.bitunix_secret_key
+        # keys of the exchange the running clients talk to (a changed EXCHANGE applies after a restart)
+        key, secret = ((s.toobit_api_key, s.toobit_api_secret) if getattr(self.rest, "exchange", "bitunix") == "toobit"
+                       else (s.bitunix_api_key, s.bitunix_secret_key))
+        self.rest.api_key, self.rest.secret_key = key, secret
+        self.ws.api_key, self.ws.secret_key = key, secret
         if changed is None or (changed or "").startswith("LLM_"):
             try:
                 self.llm = LLM(s.llm_provider, s.llm_api_key, s.llm_model, s.llm_base_url, s.llm_temperature) if s.llm_api_key else None
@@ -221,7 +222,8 @@ class Agent:
             skills = self.skills.prompt_block()
         except Exception as e:
             skills = f"(skills unavailable: {e})"
-        return SYSTEM_PROMPT.format(name=self.settings.agent_name, n_tools=len(self.tools), dry_run=self.rest.dry_run,
+        return SYSTEM_PROMPT.format(name=self.settings.agent_name, exchange=exchange_name(self.rest), n_tools=len(self.tools),
+                                    dry_run=self.rest.dry_run,
                                     tz=self.settings.timezone, now=now, skills=skills,
                                     notes="\n".join(f"- {k}: {v}" for k, v in notes.items()) or "(none)")
 

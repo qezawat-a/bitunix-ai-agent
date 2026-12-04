@@ -44,9 +44,9 @@ def _list(name: str) -> list[str]:
     return [x.strip() for x in os.getenv(name, "").split(",") if x.strip()]
 
 
-def _bitunix_proxy() -> str | None:
-    """BITUNIX_PROXY, unless it points at this agent's own HTTP API port (a common copy-paste mistake that gives 404s)."""
-    p = (os.getenv("BITUNIX_PROXY") or "").split("#")[0].strip()
+def _bitunix_proxy(name: str = "BITUNIX_PROXY") -> str | None:
+    """BITUNIX_PROXY (or TOOBIT_PROXY), unless it points at this agent's own HTTP API port (a common copy-paste mistake that gives 404s)."""
+    p = (os.getenv(name) or "").split("#")[0].strip()
     if not p:
         return None
     if "://" not in p:
@@ -55,9 +55,23 @@ def _bitunix_proxy() -> str | None:
     m = _re.match(r"^\w+://(?:[^@/]*@)?(127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)", p)
     own = (os.getenv("API_PORT") or "8080").split("#")[0].strip()
     if m and m.group(2) == own:
-        print(f"BITUNIX_PROXY={p} is J-Rock's own API port, not a VPN proxy. Ignoring it and connecting directly.")
+        print(f"{name}={p} is J-Rock's own API port, not a VPN proxy. Ignoring it and connecting directly.")
         return None
     return p
+
+
+def _exchange() -> str:
+    """EXCHANGE: bitunix (default) or toobit."""
+    v = (os.getenv("EXCHANGE") or "bitunix").split("#", 1)[0].strip().strip("\"'").lower()
+    if v not in ("bitunix", "toobit"):
+        print(f"EXCHANGE={v!r} is not supported (bitunix | toobit). Using bitunix.")
+        return "bitunix"
+    return v
+
+
+def _s(name: str, default: str) -> str:
+    v = os.getenv(name)
+    return default if v is None or not v.split("#", 1)[0].strip() else v.split("#", 1)[0].strip().strip("\"'")
 
 
 def _api_port() -> int:
@@ -98,6 +112,19 @@ class Settings:
     http_proxy: str | None = field(default_factory=lambda: _bitunix_proxy())
     dry_run: bool = field(default_factory=lambda: _b("DRY_RUN", True))
 
+    # ---------------- Exchange selection (bitunix | toobit). Switching needs a restart.
+    exchange: str = field(default_factory=lambda: _exchange())
+
+    # ---------------- Toobit (used when EXCHANGE=toobit)
+    toobit_api_key: str = field(default_factory=lambda: os.getenv("TOOBIT_API_KEY", ""))
+    toobit_api_secret: str = field(default_factory=lambda: os.getenv("TOOBIT_API_SECRET", ""))
+    toobit_rest_url: str = field(default_factory=lambda: _s("TOOBIT_REST_URL", "https://api.toobit.com"))
+    toobit_ws_url: str = field(default_factory=lambda: _s("TOOBIT_WS_URL", "wss://stream.toobit.com"))
+    toobit_recv_window: int = field(default_factory=lambda: int(_f("TOOBIT_RECV_WINDOW", 5000)))
+    toobit_tpsl_stop_type: str = field(default_factory=lambda: _s("TOOBIT_TPSL_STOP_TYPE", "LAST_PRICE").upper())
+    toobit_listenkey_keepalive_min: float = field(default_factory=lambda: _f("TOOBIT_LISTENKEY_KEEPALIVE_MIN", 30))
+    toobit_proxy: str | None = field(default_factory=lambda: _bitunix_proxy("TOOBIT_PROXY"))
+
     # ---------------- LLM
     llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "openai"))   # openai|anthropic|deepseek|openrouter|dashscope|custom
     llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL", ""))
@@ -137,7 +164,16 @@ class Settings:
 
     @property
     def has_keys(self) -> bool:
+        if self.exchange == "toobit":
+            return bool(self.toobit_api_key and self.toobit_api_secret)
         return bool(self.bitunix_api_key and self.bitunix_secret_key)
+
+    @property
+    def exchange_keys(self) -> tuple[str, str]:
+        """(api key, secret) of the selected exchange."""
+        if self.exchange == "toobit":
+            return self.toobit_api_key, self.toobit_api_secret
+        return self.bitunix_api_key, self.bitunix_secret_key
 
 
 settings = Settings()

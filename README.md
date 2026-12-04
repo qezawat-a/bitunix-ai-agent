@@ -80,6 +80,40 @@ Verified against the live API on 2026-11-26:
 - WS `unsubscribe` example uses `channel`, table uses `ch` → both sent.
 - HEDGE close follows the official table (close long = `BUY`+`CLOSE`+`positionId`); ONE_WAY close uses the opposite side + `reduceOnly`. If Bitunix rejects the shape with a parameter error, the engine retries with the other documented form (a rejected request executes nothing).
 
+## Toobit (EXCHANGE=toobit)
+
+J-Rock can trade **Toobit USDT-M perpetual futures** instead of Bitunix. Bitunix stays the default and behaves exactly as before.
+
+| Setting | Value |
+|---|---|
+| `EXCHANGE` | `toobit` (default `bitunix`). Restart after changing it. |
+| `TOOBIT_API_KEY` | Toobit API key (toobit.com > API Management, enable futures trading) |
+| `TOOBIT_API_SECRET` | Toobit API secret |
+| `TOOBIT_TPSL_STOP_TYPE` | optional: `LAST_PRICE` (default) or `MARK_PRICE`, the TP/SL trigger used when a request names none |
+| `TOOBIT_RECV_WINDOW` | optional: signed-request window in ms (default 5000, max 60000) |
+| `TOOBIT_PROXY` | optional: proxy for Toobit (same rules as `BITUNIX_PROXY`) |
+| `TOOBIT_REST_URL` / `TOOBIT_WS_URL` | optional: default `https://api.toobit.com` / `wss://stream.toobit.com` |
+| `TOOBIT_LISTENKEY_KEEPALIVE_MIN` | optional: user-stream keepalive (default 30 min; Toobit expires the key after 60) |
+
+Set them in `.env`, as Railway variables, or from chat (`set EXCHANGE toobit`, `set TOOBIT_API_KEY ...`, then `restart`).
+Start with `DRY_RUN=true`.
+
+How it works: `bitunix_agent/exchange/toobit/` is a REST + WebSocket client with the same methods and data shapes as the
+Bitunix client, so every smart tool works unchanged. You keep writing `BTCUSDT` and sizes in the base coin; the client maps
+`BTCUSDT` to `BTC-SWAP-USDT`, converts base coin to Toobit contracts (`contractMultiplier`, floored to `minTradePrecision`),
+uses the hedge sides `BUY_OPEN/SELL_OPEN/BUY_CLOSE/SELL_CLOSE`, signs with HMAC-SHA256 (`timestamp` + `recvWindow`, clock
+synced with `/api/v1/time`) and respects Toobit's rate limits (3000 weight/min, 60 orders/2 s, back-off on HTTP 429).
+Toobit has no position ids, so a position is named `BTCUSDT:LONG` / `BTCUSDT:SHORT`.
+
+Differences from Bitunix you should know:
+- TP/SL trigger on the **last price** by default (Toobit `CONTRACT_PRICE`); `MARK_PRICE` is available.
+- Toobit TP and SL are separate orders. Position TP/SL use `POST /api/v1/futures/position/trading-stop`; an existing TP or
+  SL is amended (never duplicated). Partial TP/SL (ladders) are market-trigger only: Toobit's trading-stop has no limit price.
+- `funding rate` is shown in percent units like on Bitunix (Toobit returns a fraction; the raw value is `fundingRateFraction`).
+- Closed-position history has no per-position funding (reported as 0); fees = open fee + close fee.
+- No mark-price kline WebSocket on Toobit (REST mark klines work); kline intervals are Toobit's (no `3d`).
+- USDT-margined contracts only.
+
 ## When Bitunix updates the docs
 ```bash
 python tools/fetch_docs.py     # re-download all 50 pages
@@ -112,7 +146,8 @@ Endpoints: `GET /v1/models`, `POST /v1/chat/completions`. J-Rock keeps its own m
 ```
 bitunix_agent/
   exchange/   spec_generated.py (from docs) · endpoints_generated.py (35 typed methods) · rest.py · ws.py · ws_spec.py
-              signing.py · validation.py · errors.py · constants.py · symbols.py · rate_limit.py
+              signing.py · validation.py · errors.py · constants.py · symbols.py · rate_limit.py · factory.py (EXCHANGE)
+              toobit/  rest.py · ws.py · signing.py · symbols.py (Toobit USDT-M client, Bitunix-shaped)
   engine/     trading.py · risk.py · indicators.py · monitor.py
   agent/      core.py · tools.py · llm.py
   interfaces/ telegram_bot.py · slack_bot.py · http_api.py

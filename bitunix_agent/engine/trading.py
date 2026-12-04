@@ -56,6 +56,10 @@ class TradingEngine:
         self.s = settings
         self.symbols = SymbolCache(rest)
         self.risk = risk or RiskManager(settings)
+        # TP/SL trigger used when a call names none: Bitunix keeps MARK_PRICE (unchanged); the Toobit client sets its own
+        # (TOOBIT_TPSL_STOP_TYPE, default LAST_PRICE).
+        dst = getattr(rest, "default_stop_type", None)
+        self.default_stop_type = dst if isinstance(dst, str) and dst else "MARK_PRICE"
 
     # ------------------------------------------------------------------ reads
     async def account(self) -> dict:
@@ -230,13 +234,14 @@ class TradingEngine:
     # ------------------------------------------------------------------ open
     async def open_position(self, *, symbol: str, side: str, order_type: str = "MARKET", price=None, qty=None,
                             notional_usdt=None, margin_usdt=None, risk_usdt=None, risk_pct=None, leverage: int | None = None,
-                            margin_mode: str | None = None, take_profit=None, stop_loss=None, tp_stop_type: str = "MARK_PRICE",
-                            sl_stop_type: str = "MARK_PRICE", tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
+                            margin_mode: str | None = None, take_profit=None, stop_loss=None, tp_stop_type: str | None = None,
+                            sl_stop_type: str | None = None, tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
                             tp_order_price=None, sl_order_price=None, effect: str = "GTC", client_id: str | None = None,
                             skip_risk: bool = False) -> dict:
         symbol = normalize_symbol(symbol)
         side = direction(side)
         order_type = order_type.upper()
+        tp_stop_type, sl_stop_type = tp_stop_type or self.default_stop_type, sl_stop_type or self.default_stop_type
         rules = await self.symbols.get(symbol)
         mark = await self.mark_price(symbol)
         ref = D(price) if (order_type == "LIMIT" and price is not None) else mark
@@ -337,10 +342,11 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ TP/SL
     async def set_tpsl(self, *, symbol: str, side: str | None = None, position_id: str | None = None, take_profit=None,
-                       stop_loss=None, qty=None, percent: float | None = None, tp_stop_type: str = "MARK_PRICE",
-                       sl_stop_type: str = "MARK_PRICE", tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
+                       stop_loss=None, qty=None, percent: float | None = None, tp_stop_type: str | None = None,
+                       sl_stop_type: str | None = None, tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
                        tp_order_price=None, sl_order_price=None) -> dict:
         symbol = normalize_symbol(symbol)
+        tp_stop_type, sl_stop_type = tp_stop_type or self.default_stop_type, sl_stop_type or self.default_stop_type
         if isinstance(take_profit, (list, tuple)):
             return await self.set_tp_ladder(symbol=symbol, prices=list(take_profit), side=side, position_id=position_id,
                                             tp_stop_type=tp_stop_type, stop_loss=stop_loss, sl_stop_type=sl_stop_type)
@@ -393,13 +399,14 @@ class TradingEngine:
         return {"ok": True, "method": "place_tpsl_order", "qty": fmt_decimal(q), "result": res}
 
     async def set_tp_ladder(self, *, symbol: str, prices, percents=None, side: str | None = None,
-                            position_id: str | None = None, tp_stop_type: str = "MARK_PRICE", stop_loss=None,
-                            sl_stop_type: str = "MARK_PRICE") -> dict:
+                            position_id: str | None = None, tp_stop_type: str | None = None, stop_loss=None,
+                            sl_stop_type: str | None = None) -> dict:
         """Take-profit ladder: one PARTIAL TP order per price (place_tpsl_order with tpQty), so the rungs never
         replace each other. percents = share of the position per rung (default equal split); the last rung takes
         what is left after rounding, and a rung smaller than minTradeVolume is merged into the next one.
         stop_loss (optional) goes on the whole-position TP/SL order."""
         symbol = normalize_symbol(symbol)
+        tp_stop_type, sl_stop_type = tp_stop_type or self.default_stop_type, sl_stop_type or self.default_stop_type
         if isinstance(prices, (int, float, str, Decimal)):
             prices = [prices]
         prices = [p for p in (prices or []) if p not in (None, "")]
@@ -481,7 +488,7 @@ class TradingEngine:
         return max(stops) if long else min(stops)
 
     async def move_stop_to_breakeven(self, symbol: str, side: str | None = None, offset_pct: float = 0.05,
-                                     position_id: str | None = None, sl_stop_type: str = "MARK_PRICE") -> dict:
+                                     position_id: str | None = None, sl_stop_type: str | None = None) -> dict:
         pos = await self.find_position(symbol, side, position_id)
         if not pos:
             return {"ok": False, "problems": ["no position"]}
@@ -518,9 +525,9 @@ class TradingEngine:
             o: dict[str, Any] = {"qty": each, "price": p, "side": "BUY" if side == "LONG" else "SELL", "tradeSide": "OPEN",
                                  "orderType": "LIMIT", "effect": "GTC"}
             if take_profit is not None:
-                o.update(tpPrice=rules.round_price(take_profit), tpStopType="MARK_PRICE", tpOrderType="MARKET")
+                o.update(tpPrice=rules.round_price(take_profit), tpStopType=self.default_stop_type, tpOrderType="MARKET")
             if stop_loss is not None:
-                o.update(slPrice=rules.round_price(stop_loss), slStopType="MARK_PRICE", slOrderType="MARKET")
+                o.update(slPrice=rules.round_price(stop_loss), slStopType=self.default_stop_type, slOrderType="MARKET")
             orders.append(o)
         results = [await self.rest.batch_order(symbol=symbol, orderList=orders[i:i + 5]) for i in range(0, len(orders), 5)]
         return {"ok": True, "prices": [str(p) for p in prices], "qty_each": str(each), "results": results}
