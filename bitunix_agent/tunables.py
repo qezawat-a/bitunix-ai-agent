@@ -80,7 +80,7 @@ TUNABLES: dict[str, tuple[str, str, str]] = {
     "AUTO_GUARD_MIN_POLL_SEC": ("3", "float", "floor for AUTO_GUARD_POLL_SEC"),
     "TRAIL_MIN_POLL_SEC": ("0.2", "float", "floor for TRAIL_POLL_SEC"),
     # ---------------------------------------------------------------- Toobit REST transport
-    "TOOBIT_LIST_LIMIT": ("1000", "int", "page size for open/history order, trade and position lists (Toobit max 1000)"),
+    "TOOBIT_LIST_LIMIT": ("1000", "int", "page size for open-order, open plan-order and open TP/SL lists (Toobit max 1000; history lists keep Toobit's own default)"),
     "TOOBIT_BATCH_SIZE": ("10", "int", "orders per v2 batch-orders request"),
     "TOOBIT_HTTP_TIMEOUT_SEC": ("15", "float", "HTTP timeout per Toobit request"),
     "TOOBIT_MAX_RETRIES": ("3", "int", "retries of a read on network error / 5xx / 429 / -1003"),

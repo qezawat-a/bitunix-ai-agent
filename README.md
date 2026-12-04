@@ -205,7 +205,7 @@ Timeframe defaults are short on purpose (1m/5m/15m); no signal default uses 30m 
 
 | Setting | Default | Controls |
 |---|---|---|
-| `TOOBIT_LIST_LIMIT` | `1000` | page size for open/history order, trade and position lists (Toobit max 1000) |
+| `TOOBIT_LIST_LIMIT` | `1000` | page size for open-order, open plan-order and open TP/SL lists (Toobit max 1000; history lists keep Toobit's own default) |
 | `TOOBIT_BATCH_SIZE` | `10` | orders per v2 batch-orders request |
 | `TOOBIT_HTTP_TIMEOUT_SEC` | `15` | HTTP timeout per Toobit request (*restart*) |
 | `TOOBIT_MAX_RETRIES` | `3` | retries of a read on network error / 5xx / 429 / -1003 |
