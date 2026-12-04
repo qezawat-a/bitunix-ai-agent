@@ -43,7 +43,7 @@ Docker: `docker compose up -d --build`
 - `ladder 5 limit buys on SOL between 150 and 140, total 2000 USDT`
 - `close half my BTC long` · `close everything` · `reverse my ETH position`
 - `move my stop to breakeven` · `trail my BTC stop 1.5% after 64000`
-- `analyze BTC on 15m, 1h, 4h, 1d and give me a plan`
+- `analyze BTC on my timeframes and give me a plan` (the `ANALYSIS_INTERVALS` setting, default 1m, 5m, 15m)
 - `top gainers with volume over 10M` · `most negative funding right now`
 - `alert me if ETH mark drops below 3000` · `every hour check my positions and report`
 - `what's my win rate this month?` · `show the raw history of TP/SL orders`
@@ -88,10 +88,11 @@ Every failure comes back to the model as a structured error with the official me
 Set them in `.env`, as Railway variables, or from chat (`set TOOBIT_API_KEY ...`, then `restart`). Start with `DRY_RUN=true`.
 
 How it works: you keep writing `BTCUSDT` and sizes in the base coin; the client maps `BTCUSDT` to `BTC-SWAP-USDT`, converts
-base coin to Toobit contracts (`contractMultiplier`, floored to `minTradePrecision`), uses v2 `side` BUY/SELL +
+base coin to Toobit contracts (`contractMultiplier`, on the `minTradePrecision` step, rounded by `QTY_ROUNDING`, default down), uses v2 `side` BUY/SELL +
 `positionSide` LONG/SHORT (open long BUY+LONG, close long SELL+LONG, open short SELL+SHORT, close short BUY+SHORT), signs with
 HMAC-SHA256 (`timestamp` + `recvWindow`, clock synced with `/api/v1/time`; v2 JSON bodies are compact and signed byte-for-byte
-after the query string) and respects Toobit's rate limits (3000 weight/min, 60 orders/2 s, back-off on HTTP 429).
+after the query string) and respects Toobit's rate limits (3000 weight/min, 60 orders/2 s, back-off on HTTP 429; all
+settings, see below).
 Toobit has no position ids, so a position is named `BTCUSDT:LONG` / `BTCUSDT:SHORT`.
 
 What to know:
@@ -100,10 +101,146 @@ What to know:
   replaces the order: it gets a new orderId), never duplicated. Partial TP/SL (ladders) are created market-trigger only
   (trading-stop has no limit price); `modify_tpsl_order` can switch one to LIMIT afterwards.
 - Attached TP/SL go on opening orders only (Toobit creates none for closing orders).
-- `funding rate` is shown in percent units (Toobit returns a fraction; the raw value is `fundingRateFraction`).
+- `funding rate` is shown in percent units by default (`FUNDING_RATE_UNIT=fraction` shows Toobit's raw fraction; the raw
+  value is always in `fundingRateFraction`).
 - Closed-position history has no per-position funding (reported as 0); fees = open fee + close fee.
 - No mark-price kline WebSocket on Toobit (REST mark klines work); kline intervals are Toobit's (no `3d`).
 - USDT-margined contracts only. New Toobit endpoints are reachable at once through the `raw_request` tool.
+
+## Behaviour settings (nothing hardcoded)
+
+Every timeframe, indicator period, threshold, default, limit and loop interval is a setting. Set any of them in `.env`,
+as a Railway variable, or from chat (`set ANALYSIS_INTERVALS=1m,5m,15m`); chat values are stored in the settings table and
+apply on the next use (the ones marked *restart* need `restart`). `settings all` in chat (or the `get_settings` tool) lists
+each one with its current value and default. A bad value falls back to the default with a warning.
+Timeframe defaults are short on purpose (1m/5m/15m); no signal default uses 30m or slower.
+
+### Timeframes
+
+| Setting | Default | Controls |
+|---|---|---|
+| `ANALYSIS_INTERVALS` | `1m,5m,15m` | timeframes multi_timeframe_analysis analyses (comma list) |
+| `DEFAULT_INTERVAL` | `5m` | timeframe technical_analysis and GET /v1/analysis use when none is given |
+| `LIVE_KLINE_INTERVAL` | `1m` | candle stream live_subscribe opens for channel=kline when no interval is given |
+
+### Technical analysis / indicators
+
+| Setting | Default | Controls |
+|---|---|---|
+| `TA_CANDLES` | `200` | candles technical_analysis reads when no limit is given |
+| `TA_MAX_CANDLES` | `200` | upper cap on candles per technical_analysis call |
+| `TA_MIN_CANDLES` | `30` | fewest candles technical_analysis accepts |
+| `TA_KLINE_TYPE` | `LAST_PRICE` | LAST_PRICE or MARK_PRICE candles for technical_analysis by default |
+| `TA_EMA_FAST` | `20` | fast EMA period (also the trend filter's first EMA) |
+| `TA_EMA_MID` | `50` | middle EMA period (trend filter's second EMA) |
+| `TA_EMA_SLOW` | `200` | slow EMA period |
+| `TA_RSI_PERIOD` | `14` | RSI period |
+| `TA_MACD_FAST` | `12` | MACD fast EMA |
+| `TA_MACD_SLOW` | `26` | MACD slow EMA |
+| `TA_MACD_SIGNAL` | `9` | MACD signal EMA |
+| `TA_BB_PERIOD` | `20` | Bollinger period |
+| `TA_BB_STD` | `2` | Bollinger band width in std devs |
+| `TA_ATR_PERIOD` | `14` | ATR period |
+| `TA_STOCHRSI_PERIOD` | `14` | StochRSI RSI/stoch period |
+| `TA_STOCHRSI_K` | `3` | StochRSI %K smoothing |
+| `TA_STOCHRSI_D` | `3` | StochRSI %D smoothing |
+| `TA_ADX_PERIOD` | `14` | ADX period |
+| `TA_SWING_LOOKBACK` | `5` | candles each side for a swing high/low |
+| `TA_SWING_COUNT` | `3` | how many recent swing highs/lows to report |
+
+### Market snapshot / scanners / funding
+
+| Setting | Default | Controls |
+|---|---|---|
+| `SNAPSHOT_DEPTH_LIMIT` | `50` | order-book levels market_snapshot fetches |
+| `SNAPSHOT_IMBALANCE_LEVELS` | `20` | levels per side in market_snapshot's book imbalance |
+| `SCAN_TOP` | `15` | rows scan_market returns by default |
+| `SCAN_SORT_BY` | `change` | scan_market default sort: change, loss, volume, volatility, abs_change |
+| `SCAN_MIN_QUOTE_VOL` | `1000000` | scan_market skips symbols with less 24h quote volume (USDT) |
+| `FUNDING_SCAN_TOP` | `15` | rows per side funding_scan returns by default |
+| `FUNDING_RATE_UNIT` | `percent` | get_funding_rate fundingRate unit: percent (fraction x 100) or fraction |
+
+### Orders / engine
+
+| Setting | Default | Controls |
+|---|---|---|
+| `DEFAULT_ORDER_TYPE` | `MARKET` | MARKET or LIMIT when open/close position names no order_type |
+| `DEFAULT_TIME_IN_FORCE` | `GTC` | GTC, IOC, FOK or POST_ONLY for LIMIT orders that name none |
+| `QTY_ROUNDING` | `down` | how sizes are rounded to the symbol step: down, up or nearest |
+| `ORDER_BATCH_CHUNK` | `5` | orders per batch when an oversize order or ladder is split |
+| `LADDER_COUNT` | `5` | orders ladder_orders places when no count is given |
+| `BREAKEVEN_OFFSET_PCT` | `0.05` | price % beyond entry for move_stop_to_breakeven when no offset is given |
+| `TP_LADDER_WAIT_TRIES` | `10` | checks for the fill before an open_position TP ladder is placed |
+| `TP_LADDER_WAIT_SEC` | `1` | seconds between those checks |
+| `LIQ_DEFAULT_MMR` | `0.005` | maintenance margin rate estimate_liquidation uses if no tier matches |
+| `RISK_HIGH_LEVERAGE_WARN` | `25` | leverage at/above which a trade gets a high-leverage warning |
+| `OVERVIEW_ORDERS_LIMIT` | `100` | open orders / TP-SL orders account_overview reads |
+
+### Reports, tools, chat
+
+| Setting | Default | Controls |
+|---|---|---|
+| `PERF_DAYS` | `30` | days performance_report covers by default |
+| `PERF_PAGE_SIZE` | `100` | history positions per page in performance_report |
+| `PERF_MAX_ROWS` | `1000` | most closed positions performance_report reads |
+| `JOURNAL_LIMIT` | `20` | rows trade_journal returns by default |
+| `LIVE_BOOK_DEPTH` | `10` | book levels live_snapshot shows |
+| `LIVE_TRADES_SHOWN` | `10` | recent trades live_snapshot shows |
+| `TASK_MIN_INTERVAL_SEC` | `15` | fastest a scheduled task may repeat (seconds) |
+| `CONFIRM_TTL_SEC` | `600` | seconds a pending trade confirmation stays valid |
+| `CHAT_HISTORY_MESSAGES` | `60` | past chat messages sent to the LLM |
+| `TOOL_RESULT_MAX_CHARS` | `12000` | longest tool result kept in the chat (longer is cut) |
+
+### Background loops
+
+| Setting | Default | Controls |
+|---|---|---|
+| `ALERT_POLL_SEC` | `5` | seconds between alert checks |
+| `TASKS_POLL_SEC` | `5` | seconds between scheduled-task checks |
+| `AUTO_GUARD_POLL_SEC` | `5` | seconds between auto-guard checks (min AUTO_GUARD_MIN_POLL_SEC) |
+| `AUTO_GUARD_MIN_POLL_SEC` | `3` | floor for AUTO_GUARD_POLL_SEC |
+| `TRAIL_MIN_POLL_SEC` | `0.2` | floor for TRAIL_POLL_SEC |
+
+### Toobit REST transport
+
+| Setting | Default | Controls |
+|---|---|---|
+| `TOOBIT_LIST_LIMIT` | `1000` | page size for open/history order, trade and position lists (Toobit max 1000) |
+| `TOOBIT_BATCH_SIZE` | `10` | orders per v2 batch-orders request |
+| `TOOBIT_HTTP_TIMEOUT_SEC` | `15` | HTTP timeout per Toobit request (*restart*) |
+| `TOOBIT_MAX_RETRIES` | `3` | retries of a read on network error / 5xx / 429 / -1003 |
+| `TOOBIT_RETRY_BASE_SEC` | `0.25` | network-error back-off: base x 2^attempt seconds |
+| `TOOBIT_RETRY_MAX_SEC` | `4` | cap on that back-off |
+| `TOOBIT_RATE_ERROR_WAIT_SEC` | `0.5` | wait x attempt after Toobit -1003/-1015 (too many requests) |
+| `TOOBIT_429_DEFAULT_WAIT_SEC` | `1` | HTTP 429 back-off when Toobit gives no reset time |
+| `TOOBIT_429_MIN_WAIT_SEC` | `0.5` | shortest HTTP 429 back-off |
+| `TOOBIT_429_MAX_WAIT_SEC` | `60` | longest HTTP 429 back-off |
+| `TOOBIT_WEIGHT_LIMIT` | `3000` | request-weight budget per TOOBIT_WEIGHT_PERIOD_SEC (docs 3000/min) (*restart*) |
+| `TOOBIT_WEIGHT_PERIOD_SEC` | `60` | window of TOOBIT_WEIGHT_LIMIT (*restart*) |
+| `TOOBIT_ORDER_LIMIT` | `60` | order requests per TOOBIT_ORDER_PERIOD_SEC (docs 60/2s) (*restart*) |
+| `TOOBIT_ORDER_PERIOD_SEC` | `2` | window of TOOBIT_ORDER_LIMIT (*restart*) |
+| `TOOBIT_RATE_HEADROOM` | `0.9` | share of the rate limits J-Rock uses (0.9 = 10% spare) (*restart*) |
+| `TOOBIT_SPEC_TTL_SEC` | `600` | seconds contract specs / trading rules are cached |
+| `TOOBIT_KLINE_DEFAULT_LIMIT` | `100` | candles get_kline returns when no limit is given |
+| `TOOBIT_ORDER_CLIENT_ID_PREFIX` | `ai` | prefix of generated clientOrderIds for regular orders |
+| `TOOBIT_PLAN_CLIENT_ID_PREFIX` | `ap` | prefix of generated clientOrderIds for plan orders |
+
+### Toobit WebSocket
+
+| Setting | Default | Controls |
+|---|---|---|
+| `TOOBIT_WS_PING_SEC` | `15` | seconds between WebSocket pings |
+| `TOOBIT_WS_RECONNECT_MIN_SEC` | `1` | first reconnect wait after a WebSocket drop |
+| `TOOBIT_WS_RECONNECT_MAX_SEC` | `30` | cap of the doubling reconnect wait |
+| `TOOBIT_WS_OPEN_TIMEOUT_SEC` | `15` | WebSocket connect timeout |
+| `TOOBIT_WS_CLOSE_TIMEOUT_SEC` | `5` | WebSocket close timeout |
+| `TOOBIT_WS_TRADE_BUFFER` | `500` | recent trades kept per symbol from the trade stream (*restart*) |
+| `TOOBIT_WS_EVENT_QUEUE` | `10000` | account events buffered for notifications (*restart*) |
+
+Existing behaviour settings that were already configurable keep their names: `AUTO_GUARD`, `AUTO_GUARD_BE_ROI` (15),
+`AUTO_GUARD_BE_OFFSET_ROI` (5), `AUTO_GUARD_TRAIL_ROI` (20), `AUTO_GUARD_TRAIL_CALLBACK_ROI` (10), `TRAIL_PRICE_TYPE` (LAST),
+`TRAIL_POLL_SEC` (1), `GUARD_SL_STOP_TYPE` (LAST_PRICE), `CONFIRM_*`, `RISK_*`, `LLM_*`, `TOOBIT_RECV_WINDOW`,
+`TOOBIT_TPSL_STOP_TYPE`, `TOOBIT_LISTENKEY_KEEPALIVE_MIN`.
 
 ## Interfaces
 

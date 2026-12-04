@@ -10,7 +10,7 @@ Run the agent on a server (VPS, Railway, home PC) and point your app at it. All 
 | POST | `/v1/chat` | `{"chat_id":"phone-1","message":"long BTC 50 USDT 10x"}` | `{"chat_id","reply"}` |
 | GET | `/v1/overview` | – | account, positions, open orders, TP/SL, risk |
 | GET | `/v1/market/{symbol}` | – | price, mark, funding, spread, book imbalance, rules |
-| GET | `/v1/analysis/{symbol}?interval=1h` | – | indicators + trend |
+| GET | `/v1/analysis/{symbol}?interval=5m` | – | indicators + trend (no interval = `DEFAULT_INTERVAL`) |
 | GET | `/v1/tools` | – | every tool with JSON schema (`mutating` flag) |
 | POST | `/v1/tools/{name}?chat_id=phone-1` | tool args JSON | tool result (may be `PENDING_CONFIRMATION`) |
 | POST | `/v1/confirm/{id}?chat_id=phone-1` | – | executes a pending action |
@@ -61,7 +61,7 @@ class AgentApi(private val base: String, private val token: String) {
 
 Examples:
 ```kotlin
-api.chat("analyze BTC 4h and suggest a trade")
+api.chat("analyze BTC 5m and suggest a trade")
 api.tool("open_position", """{"symbol":"BTCUSDT","side":"LONG","margin_usdt":50,"leverage":10,"stop_loss":58000}""")
 api.tool("close_position", """{"symbol":"BTCUSDT","percent":50}""")
 api.tool("api_get_pending_positions", "{}")            // any official endpoint, same parameter names as the docs

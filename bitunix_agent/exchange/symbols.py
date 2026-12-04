@@ -128,11 +128,22 @@ class SymbolRules:
 
 
 class SymbolCache:
-    def __init__(self, rest, ttl_sec: int = 600):
+    def __init__(self, rest, ttl_sec: float | None = None):
         self.rest = rest
-        self.ttl = ttl_sec
+        self._ttl = ttl_sec   # None = TOOBIT_SPEC_TTL_SEC, read live
         self._rules: dict[str, SymbolRules] = {}
         self._loaded = 0.0
+
+    @property
+    def ttl(self) -> float:
+        if self._ttl is not None:
+            return self._ttl
+        from .. import tunables
+        return tunables.num("TOOBIT_SPEC_TTL_SEC")
+
+    @ttl.setter
+    def ttl(self, v: float | None) -> None:
+        self._ttl = v
 
     async def refresh(self) -> None:
         data = await self.rest.get_trading_pairs()

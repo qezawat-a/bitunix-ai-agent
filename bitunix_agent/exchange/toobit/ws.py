@@ -20,6 +20,7 @@ from typing import Any, Awaitable, Callable
 
 import websockets
 
+from ... import tunables as T
 from ..symbols import normalize_symbol
 from .symbols import from_toobit, to_toobit
 
@@ -69,11 +70,12 @@ class _Conn:
             self._task.cancel()
 
     async def _run(self):
-        backoff = 1
+        backoff = T.positive("TOOBIT_WS_RECONNECT_MIN_SEC")
         while not self._stop:
             try:
                 url = await self.url_fn()
-                kw = {"ping_interval": None, "close_timeout": 5, "open_timeout": 15, "max_size": 2**24}
+                kw = {"ping_interval": None, "close_timeout": T.positive("TOOBIT_WS_CLOSE_TIMEOUT_SEC"),
+                      "open_timeout": T.positive("TOOBIT_WS_OPEN_TIMEOUT_SEC"), "max_size": 2**24}
                 if self.owner.proxy is False or self.owner.proxy == "direct":
                     kw["proxy"] = None            # websockets: None = direct connection (ignore HTTPS_PROXY)
                 elif self.owner.proxy is not None:
@@ -83,7 +85,7 @@ class _Conn:
                     self.connected.set()
                     if self.private:
                         self.logged_in.set()
-                    backoff = 1
+                    backoff = T.positive("TOOBIT_WS_RECONNECT_MIN_SEC")
                     pinger = asyncio.create_task(self._pinger())
                     try:
                         for arg in list(self.subs.values()):
@@ -102,11 +104,11 @@ class _Conn:
             if self._stop:
                 break
             await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 30)
+            backoff = min(backoff * 2, max(T.positive("TOOBIT_WS_RECONNECT_MAX_SEC"), T.positive("TOOBIT_WS_RECONNECT_MIN_SEC")))
 
     async def _pinger(self):
         while True:
-            await asyncio.sleep(self.owner.ping_interval)
+            await asyncio.sleep(self.owner.ping_interval or T.positive("TOOBIT_WS_PING_SEC"))
             try:
                 await self.send({"ping": int(time.time() * 1000)})
             except Exception:
@@ -116,8 +118,10 @@ class _Conn:
 class ToobitWS:
     exchange = "toobit"
 
-    def __init__(self, api_key: str = "", secret_key: str = "", *, rest=None, url: str = WS_URL, ping_interval: float = 15.0,
-                 listen_key_keepalive_sec: float = 1800.0, proxy: Any = None, trade_history: int = 500):
+    def __init__(self, api_key: str = "", secret_key: str = "", *, rest=None, url: str = WS_URL, ping_interval: float | None = None,
+                 listen_key_keepalive_sec: float = 1800.0, proxy: Any = None, trade_history: int | None = None):
+        """ping_interval None = TOOBIT_WS_PING_SEC (live); trade_history None = TOOBIT_WS_TRADE_BUFFER."""
+        trade_history = trade_history or T.pos_int("TOOBIT_WS_TRADE_BUFFER")
         self.api_key, self.secret_key = api_key, secret_key
         self.rest = rest
         self.url = url.rstrip("/")
@@ -138,7 +142,7 @@ class ToobitWS:
         self.positions: dict[str, dict] = {}
         self.orders: dict[str, dict] = {}
         self.tpsl: dict[str, dict] = {}
-        self.events: asyncio.Queue = asyncio.Queue(maxsize=10_000)
+        self.events: asyncio.Queue = asyncio.Queue(maxsize=T.pos_int("TOOBIT_WS_EVENT_QUEUE"))
 
     def on(self, channel: str, handler: Handler):
         self._handlers[channel].append(handler)

@@ -41,6 +41,13 @@ NEEDS_RESTART = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_PROXY", "TELEGRAM_API_URL", "SL
                  "API_TOKEN", "TOOBIT_PROXY", "TOOBIT_REST_URL", "TOOBIT_WS_URL",
                  "TOOBIT_LISTENKEY_KEEPALIVE_MIN", "WATCH_SYMBOLS", "DATABASE_URL", "API_HOST", "API_PORT"}
 
+# Behaviour settings (timeframes, indicator periods, scanners, order defaults, transport limits, loop intervals):
+# every one listed with its default, read live; the few read only at startup need a restart.
+from ..tunables import RESTART as _TUNABLE_RESTART, describe as _describe_tunables  # noqa: E402
+
+KNOWN.update(_describe_tunables())
+NEEDS_RESTART |= _TUNABLE_RESTART
+
 
 def is_secret(name: str) -> bool:
     return any(h in name.upper() for h in SECRET_HINTS) and not name.upper().endswith("_IDS")

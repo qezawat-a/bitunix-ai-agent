@@ -39,7 +39,7 @@ SYM = P("symbol", required=True, description="Contract, e.g. BTCUSDT (Toobit BTC
 SYM_OPT = P("symbol", description="Contract, e.g. BTCUSDT; empty = all")
 PID = P("positionId", required=True, description="Position id = SYMBOL:SIDE, e.g. BTCUSDT:LONG (Toobit has no position ids)")
 PID_OPT = P("positionId", description="Position id = SYMBOL:SIDE, e.g. BTCUSDT:LONG")
-LIMIT = P("limit", "int", description="Rows to return (Toobit max 1000)")
+LIMIT = P("limit", "int", description="Rows to return (Toobit max 1000; open-order lists default to TOOBIT_LIST_LIMIT)")
 START = P("startTime", "int", description="Start time, ms")
 END = P("endTime", "int", description="End time, ms")
 QTY = P("qty", required=True, description="Size in BASE coin (e.g. 0.01 BTC); converted to contracts (floored to the step)")
@@ -65,9 +65,9 @@ ORDER_FIELDS = [
                                               "(BUY closes a long, SELL closes a short)", enum=SIDES),
     P("tradeSide", description="OPEN (default) or CLOSE", enum=["OPEN", "CLOSE"]),
     P("positionId", description="For CLOSE: SYMBOL:SIDE of the position (wins over side)"),
-    P("orderType", description="MARKET (default) or LIMIT", enum=ORDER_TYPES),
+    P("orderType", description="MARKET or LIMIT (default: DEFAULT_ORDER_TYPE setting, MARKET)", enum=ORDER_TYPES),
     P("price", description="Limit price (LIMIT only)"),
-    P("effect", description="Time in force for LIMIT (default GTC)", enum=EFFECTS),
+    P("effect", description="Time in force for LIMIT (default: DEFAULT_TIME_IN_FORCE setting, GTC)", enum=EFFECTS),
     P("clientId", description="Client order id (generated if empty)"),
     *_tp_sl(),
 ]
@@ -177,7 +177,7 @@ TOOL_SPEC: dict[str, dict] = {e["key"]: e for e in [
        P("side", required=True, description="Same convention as place_order", enum=SIDES),
        P("tradeSide", description="OPEN (default) or CLOSE (conditional close of a fixed qty)", enum=["OPEN", "CLOSE"]),
        P("positionId", description="For CLOSE: SYMBOL:SIDE"),
-       P("orderType", description="MARKET (default, Toobit STOP_MARKET) or LIMIT (Toobit STOP) after the trigger", enum=ORDER_TYPES),
+       P("orderType", description="MARKET (Toobit STOP_MARKET) or LIMIT (Toobit STOP) after the trigger; default DEFAULT_ORDER_TYPE (MARKET)", enum=ORDER_TYPES),
        P("price", description="Limit price after the trigger (LIMIT)"), P("effect", enum=EFFECTS, description="LIMIT time in force"),
        P("stopType", description="Trigger price type; default TOOBIT_TPSL_STOP_TYPE", enum=STOP_TYPES), P("clientId"),
        *_tp_sl()], mutating=True,

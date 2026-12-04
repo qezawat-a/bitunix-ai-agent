@@ -30,11 +30,12 @@ import asyncio
 import logging
 import time
 import uuid
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal
 from typing import Any
 
 import httpx
 
+from ... import tunables as T
 from ..errors import ExchangeAPIError, ExchangeNetworkError, ValidationError
 from ..symbols import D
 from .signing import build_query, compact_json, sign
@@ -75,9 +76,18 @@ WEIGHTS = {("POST", P_BATCH): 2, ("DELETE", P_BATCH): 3, ("POST", P_ORDER_UPDATE
            ("GET", "/api/v1/futures/historyPositions"): 5, ("GET", "/api/v1/futures/accountLeverage"): 5,
            ("GET", "/api/v1/futures/commissionRate"): 5, ("GET", "/api/v1/futures/todayPnl"): 5,
            ("POST", P_TRADING_STOP): 3, ("GET", "/quote/v1/contract/ticker/24hr"): 40}
-KLINE_INTERVALS = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "1w", "1M")
+KLINE_INTERVALS = T.KLINE_INTERVALS   # protocol constant (docs); which ones J-Rock analyses is a setting
 _IV_MS = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000, "M": 2_592_000_000}
-PAGE_MAX = 1000   # largest page the v2 list endpoints accept (docs: limit max 1000)
+PAGE_MAX = 1000   # largest page the v2 list endpoints accept (docs: limit max 1000); TOOBIT_LIST_LIMIT sets the default
+
+
+def page_max() -> int:
+    """Default page size J-Rock requests for open-order lists (TOOBIT_LIST_LIMIT, default 1000, capped at PAGE_MAX)."""
+    return min(T.pos_int("TOOBIT_LIST_LIMIT"), PAGE_MAX)
+
+
+def _client_id(setting: str) -> str:
+    return T.text(setting) + uuid.uuid4().hex[:24]
 
 STOP_TO_TOOBIT = {"LAST_PRICE": "CONTRACT_PRICE", "LAST": "CONTRACT_PRICE", "CONTRACT_PRICE": "CONTRACT_PRICE",
                   "MARK_PRICE": "MARK_PRICE", "MARK": "MARK_PRICE"}
@@ -89,6 +99,7 @@ STATUS_MAP = {"PENDING_NEW": "INIT", "NEW": "NEW", "PARTIALLY_FILLED": "PART_FIL
 V1_TO_V2_SIDE = {"BUY_OPEN": ("BUY", "LONG"), "SELL_OPEN": ("SELL", "SHORT"), "BUY_CLOSE": ("BUY", "SHORT"),
                  "SELL_CLOSE": ("SELL", "LONG")}
 NOT_FOUND = {-2013, -1143}
+_ROUNDING = {"down": ROUND_DOWN, "up": ROUND_UP, "nearest": ROUND_HALF_UP}
 
 ToobitAPIError = ExchangeAPIError   # Toobit's error answer (code table in exchange/errors.py)
 
@@ -97,6 +108,7 @@ class _Bucket:
     """Token bucket: `capacity` units refilled over `period` seconds."""
 
     def __init__(self, capacity: float, period: float, safety: float = 0.9):
+        capacity, period, safety = max(capacity, 1e-9), max(period, 1e-9), min(max(safety, 0.01), 1.0)
         self.capacity = capacity * safety
         self.rate = self.capacity / period
         self.tokens = self.capacity
@@ -135,12 +147,14 @@ class ToobitREST:
     exchange = "toobit"
     position_mode = "HEDGE"   # Toobit USDT-M positions are always per side (LONG and SHORT); J-Rock runs HEDGE only
 
-    def __init__(self, api_key: str = "", secret_key: str = "", *, base_url: str = REST_BASE_URL, timeout: float = 15.0,
-                 max_retries: int = 3, dry_run: bool = False, recv_window: int = 5000, default_stop_type: str = "LAST_PRICE",
-                 spec_ttl_sec: float = 600.0, transport: httpx.AsyncBaseTransport | None = None, proxy: str | None = None):
+    def __init__(self, api_key: str = "", secret_key: str = "", *, base_url: str = REST_BASE_URL, timeout: float | None = None,
+                 max_retries: int | None = None, dry_run: bool = False, recv_window: int = 5000, default_stop_type: str = "LAST_PRICE",
+                 spec_ttl_sec: float | None = None, transport: httpx.AsyncBaseTransport | None = None, proxy: str | None = None):
+        """timeout / max_retries / spec_ttl_sec: None = the settings TOOBIT_HTTP_TIMEOUT_SEC / TOOBIT_MAX_RETRIES /
+        TOOBIT_SPEC_TTL_SEC (the last two read live). Rate limits: TOOBIT_WEIGHT_* / TOOBIT_ORDER_* / TOOBIT_RATE_HEADROOM."""
         self.api_key, self.secret_key = api_key, secret_key
         self.base_url = base_url.rstrip("/")
-        self.max_retries = max_retries
+        self._max_retries = max_retries
         self.dry_run = dry_run
         self.recv_window = int(recv_window)
         self.default_stop_type = (default_stop_type or "LAST_PRICE").upper()
@@ -148,18 +162,40 @@ class ToobitREST:
             self.default_stop_type = "LAST_PRICE"
         self.clock_offset_ms = 0
         self._clock_synced = False
-        self.spec_ttl = spec_ttl_sec
+        self._spec_ttl = spec_ttl_sec
         self._contracts: dict[str, dict] = {}
         self._contracts_at = 0.0
-        self.weight = _Bucket(3000, 60)
-        self.orders = _Bucket(60, 2)
-        kw: dict[str, Any] = {"timeout": timeout, "transport": transport}
+        headroom = T.positive("TOOBIT_RATE_HEADROOM")
+        self.weight = _Bucket(T.positive("TOOBIT_WEIGHT_LIMIT"), T.positive("TOOBIT_WEIGHT_PERIOD_SEC"), headroom)
+        self.orders = _Bucket(T.positive("TOOBIT_ORDER_LIMIT"), T.positive("TOOBIT_ORDER_PERIOD_SEC"), headroom)
+        kw: dict[str, Any] = {"timeout": timeout if timeout is not None else T.positive("TOOBIT_HTTP_TIMEOUT_SEC"),
+                              "transport": transport}
         if proxy == "direct":
             kw["trust_env"] = False          # TOOBIT_PROXY=direct: ignore HTTPS_PROXY / HTTP_PROXY
         elif proxy:
             kw["proxy"] = proxy
         self._http = httpx.AsyncClient(**kw)
         self.on_request = None
+
+    @property
+    def max_retries(self) -> int:
+        return self._max_retries if self._max_retries is not None else max(0, T.integer("TOOBIT_MAX_RETRIES"))
+
+    @max_retries.setter
+    def max_retries(self, v: int | None) -> None:
+        self._max_retries = v
+
+    @property
+    def spec_ttl(self) -> float:
+        return self._spec_ttl if self._spec_ttl is not None else T.num("TOOBIT_SPEC_TTL_SEC")
+
+    @spec_ttl.setter
+    def spec_ttl(self, v: float | None) -> None:
+        self._spec_ttl = v
+
+    @staticmethod
+    def _backoff(attempt: int) -> float:
+        return max(0.0, min(2 ** attempt * T.num("TOOBIT_RETRY_BASE_SEC"), T.num("TOOBIT_RETRY_MAX_SEC")))
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -226,7 +262,7 @@ class ToobitREST:
                                                 content=body_str.encode("utf-8") if body is not None else None)
             except (httpx.TransportError, httpx.TimeoutException) as e:
                 if not mutating and attempt <= self.max_retries:
-                    await asyncio.sleep(min(2 ** attempt * 0.25, 4))
+                    await asyncio.sleep(self._backoff(attempt))
                     continue
                 raise ExchangeNetworkError(key, repr(e), state_unknown=mutating, client_id=client_id) from e
             if self.on_request:
@@ -237,9 +273,11 @@ class ToobitREST:
                     pass
             if resp.status_code == 429:
                 reset = resp.headers.get("X-Api-Limit-Reset-Timestamp")
-                wait = 1.0
+                dflt = T.num("TOOBIT_429_DEFAULT_WAIT_SEC")
+                wait = dflt
                 try:
-                    wait = max(0.5, min((int(reset) - self._ts()) / 1000, 60)) if reset else 1.0
+                    wait = max(T.num("TOOBIT_429_MIN_WAIT_SEC"),
+                               min((int(reset) - self._ts()) / 1000, T.num("TOOBIT_429_MAX_WAIT_SEC"))) if reset else dflt
                 except ValueError:
                     pass
                 self.weight.blocked_until = time.monotonic() + wait
@@ -250,7 +288,7 @@ class ToobitREST:
                 payload = resp.json()
             except ValueError:
                 if resp.status_code >= 500 and not mutating and attempt <= self.max_retries:
-                    await asyncio.sleep(min(2 ** attempt * 0.25, 4))
+                    await asyncio.sleep(self._backoff(attempt))
                     continue
                 if resp.status_code >= 500 and mutating:
                     raise ExchangeNetworkError(key, f"HTTP {resp.status_code}: execution status unknown", state_unknown=True,
@@ -279,7 +317,7 @@ class ToobitREST:
                 except Exception:
                     pass
             if code in (-1003, -1015) and attempt <= self.max_retries:
-                await asyncio.sleep(0.5 * attempt)
+                await asyncio.sleep(max(0.0, T.num("TOOBIT_RATE_ERROR_WAIT_SEC")) * attempt)
                 continue
             if resp.status_code >= 500 and mutating:
                 raise ExchangeNetworkError(key, f"HTTP {resp.status_code} {err}: execution status unknown", state_unknown=True,
@@ -322,9 +360,11 @@ class ToobitREST:
         return D(c["contractMultiplier"]) if c else None
 
     async def to_contracts(self, symbol: str, qty_base, *, allow_zero: bool = False) -> str:
-        """Base-coin qty -> contract count, floored to minTradePrecision (never rounds up the user's size)."""
+        """Base-coin qty -> contract count on the minTradePrecision step, rounded by QTY_ROUNDING (default down: never rounds
+        up the user's size)."""
         c = await self.contract(symbol)
-        n = (D(qty_base) / D(c["contractMultiplier"])).quantize(D(c.get("minTradePrecision") or "1"), rounding=ROUND_DOWN)
+        n = (D(qty_base) / D(c["contractMultiplier"])).quantize(D(c.get("minTradePrecision") or "1"),
+                                                                    rounding=_ROUNDING[T.text("QTY_ROUNDING")])
         if n <= 0 and not allow_zero:
             raise ValidationError("qty", [f"qty {qty_base} is below one contract step on {from_toobit(c['symbol'])} "
                                           f"({D(c['contractMultiplier']) * D(c.get('minTradePrecision') or '1')} base)"])
@@ -404,7 +444,7 @@ class ToobitREST:
             raise ValidationError("get_kline", [f"interval {interval!r} is not offered by Toobit; use one of {KLINE_INTERVALS}"])
         c = await self.contract(symbol)
         mult = D(c["contractMultiplier"])
-        lim = int(limit or 100)
+        lim = int(limit or T.pos_int("TOOBIT_KLINE_DEFAULT_LIMIT"))
         if (type or "LAST_PRICE").upper().startswith("MARK"):
             to = int(endTime or self._ts())
             frm = int(startTime or to - lim * _IV_MS[interval[-1]] * int(interval[:-1]))
@@ -544,7 +584,7 @@ class ToobitREST:
         lim, skip = int(limit or 20), int(skip or 0)
         data = await self._get("/api/v1/futures/historyPositions",
                                {"symbol": to_toobit(symbol) if symbol else None, "startTime": startTime, "endTime": endTime,
-                                "limit": min(1000, skip + lim)}, signed=True, key="get_history_positions")
+                                "limit": min(PAGE_MAX, skip + lim)}, signed=True, key="get_history_positions")
         rows = []
         for p in (data or [])[skip:skip + lim]:
             fee = D(p.get("openFee") or 0) + D(p.get("closeFee") or 0)
@@ -613,13 +653,13 @@ class ToobitREST:
             if p["slOrderType"] == "LIMIT":
                 p["slLimitPrice"] = _s(slOrderPrice if slOrderPrice is not None else slPrice)
 
-    async def order_params(self, *, symbol: str, qty, side: str, tradeSide: str | None = "OPEN", orderType: str = "MARKET",
+    async def order_params(self, *, symbol: str, qty, side: str, tradeSide: str | None = "OPEN", orderType: str | None = None,
                            price=None, effect: str | None = None, clientId: str | None = None, positionId: str | None = None,
                            tpPrice=None, tpStopType=None, tpOrderType=None, tpOrderPrice=None,
                            slPrice=None, slStopType=None, slOrderType=None, slOrderPrice=None, reduceOnly=None, **_) -> dict:
         """J-Rock place_order arguments -> Toobit v2 POST /api/v2/futures/order parameters."""
         c = await self.contract(symbol)
-        ot = str(orderType or "MARKET").upper()
+        ot = str(orderType or T.text("DEFAULT_ORDER_TYPE")).upper()
         if ot not in ("MARKET", "LIMIT"):
             raise ValidationError("place_order", [f"orderType must be MARKET or LIMIT, got {orderType!r}"])
         if ot == "LIMIT" and price is None:
@@ -629,11 +669,11 @@ class ToobitREST:
                              "quantity": await self.to_contracts(symbol, qty)}
         if ot == "LIMIT":
             p["price"] = _s(price)
-            eff = str(effect or "GTC").upper()
+            eff = str(effect or T.text("DEFAULT_TIME_IN_FORCE")).upper()
             if eff not in EFFECTS:
                 raise ValidationError("place_order", [f"effect must be one of {sorted(EFFECTS)}"])
             p["timeInForce"] = eff
-        p["newClientOrderId"] = clientId or ("ai" + uuid.uuid4().hex[:24])
+        p["newClientOrderId"] = clientId or _client_id("TOOBIT_ORDER_CLIENT_ID_PREFIX")
         opening = (v2_side, pos_side) in (("BUY", "LONG"), ("SELL", "SHORT"))
         if opening:   # docs: closing orders do not create attached TP/SL orders
             self._attach_tpsl(p, tpPrice, tpStopType, tpOrderType, tpOrderPrice, slPrice, slStopType, slOrderType, slOrderPrice)
@@ -656,8 +696,9 @@ class ToobitREST:
         for o in orderList:
             (single if (o.get("tpPrice") is not None or o.get("slPrice") is not None) else plain).append(o)
         success, failure = [], []
-        for i in range(0, len(plain), 10):
-            items = [await self.order_params(symbol=symbol, **o) for o in plain[i:i + 10]]
+        size = T.pos_int("TOOBIT_BATCH_SIZE")
+        for i in range(0, len(plain), size):
+            items = [await self.order_params(symbol=symbol, **o) for o in plain[i:i + size]]
             res = await self.request("POST", P_BATCH, body=items, signed=True, key="batch_order")
             if isinstance(res, dict) and res.get("dry_run"):
                 success += [{"dry_run": True, "order": it} for it in items]
@@ -720,7 +761,7 @@ class ToobitREST:
                                  **_) -> dict:
         await self.contracts()
         data = await self._get(P_OPEN_ORDERS, {"symbol": to_toobit(symbol) if symbol else None,
-                                               "limit": min(int(limit or PAGE_MAX), PAGE_MAX)}, signed=True, key="get_pending_orders")
+                                               "limit": min(int(limit or page_max()), PAGE_MAX)}, signed=True, key="get_pending_orders")
         rows = [await self._order_row(o) for o in data or []]
         if orderId:
             rows = [r for r in rows if str(r["orderId"]) == str(orderId)]
@@ -786,7 +827,7 @@ class ToobitREST:
         if symbol:
             syms = [to_toobit(x) for x in str(symbol).split(",") if x.strip()]
         else:
-            pending = (await self.get_pending_orders(limit=PAGE_MAX))["orderList"]
+            pending = (await self.get_pending_orders(limit=page_max()))["orderList"]
             syms = sorted({to_toobit(o["symbol"]) for o in pending if o.get("symbol")})
             if not syms:
                 return {"result": "no open orders"}
@@ -807,14 +848,14 @@ class ToobitREST:
 
     # ================================================================== plan orders (v2 algo-order STOP / STOP_MARKET)
     async def place_plan_order(self, symbol: str, side: str, qty, triggerPrice, tradeSide: str | None = "OPEN",
-                               positionId: str | None = None, orderType: str = "MARKET", price=None, effect: str | None = None,
+                               positionId: str | None = None, orderType: str | None = None, price=None, effect: str | None = None,
                                stopType: str | None = None, clientId: str | None = None, tpPrice=None, tpStopType=None,
                                tpOrderType=None, tpOrderPrice=None, slPrice=None, slStopType=None, slOrderType=None,
                                slOrderPrice=None) -> Any:
         """Conditional order: when the trigger price is hit, a MARKET (STOP_MARKET) or LIMIT (STOP) order is sent.
         tradeSide CLOSE + side = the position's direction (like place_order) makes a conditional close of a fixed qty."""
         c = await self.contract(symbol)
-        ot = str(orderType or "MARKET").upper()
+        ot = str(orderType or T.text("DEFAULT_ORDER_TYPE")).upper()
         if ot not in ("MARKET", "LIMIT"):
             raise ValidationError("place_plan_order", [f"orderType must be MARKET or LIMIT, got {orderType!r}"])
         if ot == "LIMIT" and price is None:
@@ -827,11 +868,11 @@ class ToobitREST:
                              "stopPrice": _s(triggerPrice), "triggerBy": self._trigger(stopType)}
         if ot == "LIMIT":
             p["price"] = _s(price)
-            eff = str(effect or "GTC").upper()
+            eff = str(effect or T.text("DEFAULT_TIME_IN_FORCE")).upper()
             if eff not in EFFECTS:
                 raise ValidationError("place_plan_order", [f"effect must be one of {sorted(EFFECTS)}"])
             p["timeInForce"] = eff
-        p["newClientOrderId"] = clientId or ("ap" + uuid.uuid4().hex[:24])
+        p["newClientOrderId"] = clientId or _client_id("TOOBIT_PLAN_CLIENT_ID_PREFIX")
         if (v2_side, pos_side) in (("BUY", "LONG"), ("SELL", "SHORT")):
             self._attach_tpsl(p, tpPrice, tpStopType, tpOrderType, tpOrderPrice, slPrice, slStopType, slOrderType, slOrderPrice)
         res = await self._post(P_ALGO, p, key="place_plan_order", client_id=p["newClientOrderId"])
@@ -842,14 +883,14 @@ class ToobitREST:
     async def get_pending_plan_orders(self, symbol: str | None = None, limit: int | None = None, **_) -> list[dict]:
         await self.contracts()
         data = await self._get(P_OPEN_ALGO, {"symbol": to_toobit(symbol) if symbol else None, "stopCategory": "STOP",
-                                             "limit": min(int(limit or PAGE_MAX), PAGE_MAX)}, signed=True,
+                                             "limit": min(int(limit or page_max()), PAGE_MAX)}, signed=True,
                                key="get_pending_plan_orders")
         return [await self._algo_row(o) for o in data or []]
 
     async def modify_plan_order(self, orderId: str, triggerPrice=None, price=None, qty=None, orderType: str | None = None,
                                 stopType: str | None = None, symbol: str | None = None, clientId: str | None = None) -> Any:
         """v2 algo-order/update type=STOP. The update cancels the old plan order and creates a replacement with a NEW orderId."""
-        p: dict[str, Any] = {"type": "STOP", "orderId": orderId, "newClientOrderId": clientId or ("ap" + uuid.uuid4().hex[:24])}
+        p: dict[str, Any] = {"type": "STOP", "orderId": orderId, "newClientOrderId": clientId or _client_id("TOOBIT_PLAN_CLIENT_ID_PREFIX")}
         if qty is not None:
             if not symbol:
                 raise ValidationError("modify_plan_order", ["give symbol together with qty (qty is converted to contracts)"])
@@ -918,7 +959,7 @@ class ToobitREST:
             symbol, side = _parse_pid(positionId)
         await self.contracts()
         data = await self._get(P_OPEN_ALGO, {"symbol": to_toobit(symbol) if symbol else None, "stopCategory": "STOP_PROFIT_LOSS",
-                                             "limit": min(int(limit or PAGE_MAX), PAGE_MAX)}, signed=True,
+                                             "limit": min(int(limit or page_max()), PAGE_MAX)}, signed=True,
                                key="get_pending_tpsl_orders")
         rows = [await self._algo_row(o) for o in data or []]
         rows = [r for r in rows if r["kind"] == "TPSL"]
@@ -1141,7 +1182,9 @@ def _funding_fields(f: dict) -> dict:
     units, so fundingRate = fraction x 100 and the raw fraction is kept in fundingRateFraction."""
     rate = f.get("rate")
     period = str(f.get("period") or "")
-    return {"fundingRate": str(D(rate) * 100) if rate not in (None, "") else None, "fundingRateFraction": rate,
+    pct = T.text("FUNDING_RATE_UNIT") == "percent"
+    return {"fundingRate": (str(D(rate) * 100) if pct else str(rate)) if rate not in (None, "") else None,
+            "fundingRateUnit": "percent" if pct else "fraction", "fundingRateFraction": rate,
             "fundingInterval": int(period[:-1]) if period[:-1].isdigit() else period or None,
             "nextFundingTime": f.get("nextFundingTime"), "fundingRateCap": f.get("fundingRateCap"),
             "fundingRateFloor": f.get("fundingRateFloor")}

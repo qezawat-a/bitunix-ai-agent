@@ -3,7 +3,7 @@
 POST /v1/chat                 {"chat_id": "android-1", "message": "long BTC 50 USDT 10x"} -> {"reply": "..."}
 GET  /v1/overview             account, positions, orders, TP/SL, risk
 GET  /v1/market/{symbol}      market snapshot
-GET  /v1/analysis/{symbol}?interval=1h
+GET  /v1/analysis/{symbol}?interval=5m   (no interval = DEFAULT_INTERVAL setting)
 POST /v1/tools/{tool_name}    call any agent tool directly with JSON args (same confirmation rules)
 GET  /v1/tools                list tools with JSON schemas
 POST /v1/confirm/{id}         confirm a pending action
@@ -142,7 +142,7 @@ def build_app(agent) -> Starlette:
         return await agent.engine.market_snapshot(req.path_params["symbol"])
 
     async def analysis(req):
-        return await agent.engine.technical_analysis(req.path_params["symbol"], req.query_params.get("interval", "1h"))
+        return await agent.engine.technical_analysis(req.path_params["symbol"], req.query_params.get("interval") or None)
 
     async def tools(req):
         return [dict(t.schema(), mutating=t.mutating) for t in agent.tools.values()]

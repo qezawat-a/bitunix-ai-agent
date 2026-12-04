@@ -7,6 +7,7 @@ import os
 from decimal import Decimal
 from typing import Awaitable, Callable
 
+from .. import tunables as T
 from ..exchange.symbols import D, normalize_symbol
 from ..storage.db import DB
 from .trading import TradingEngine
@@ -17,14 +18,21 @@ Notify = Callable[[str, str], Awaitable[None]]   # (chat_id, text)
 
 class Monitor:
     def __init__(self, engine: TradingEngine, db: DB, notify: Notify, run_agent: Callable[[str, str], Awaitable[str]] | None = None,
-                 poll_sec: float = 5.0):
+                 poll_sec: float | None = None):
         self.engine, self.db, self.notify, self.run_agent = engine, db, notify, run_agent
-        self.poll = poll_sec
+        self._poll = poll_sec   # None = ALERT_POLL_SEC, read live
         self._tasks: list[asyncio.Task] = []
         self._last_task_reply: dict[str, str] = {}
-        self.margin_rate_alert = Decimal("0.8")  # notify when marginRate crosses this (closer to 1 = closer to liquidation)
         self._warned: set[str] = set()
         self._guard_done: dict[str, set[str]] = {}   # positionId -> {"be", "trail"}
+
+    @property
+    def poll(self) -> float:
+        return self._poll if self._poll is not None else T.positive("ALERT_POLL_SEC")
+
+    @poll.setter
+    def poll(self, v: float | None) -> None:
+        self._poll = v
 
     def start(self):
         self._tasks = [asyncio.create_task(self._alerts_loop()), asyncio.create_task(self._trailing_loop()),
@@ -106,7 +114,7 @@ class Monitor:
                             log.info("trailing SL %s -> %s", t["position_id"], sl)
             except Exception:
                 log.exception("trailing loop")
-            await asyncio.sleep(max(0.2, _env_float("TRAIL_POLL_SEC", 1.0)))
+            await asyncio.sleep(max(T.positive("TRAIL_MIN_POLL_SEC"), _env_float("TRAIL_POLL_SEC", 1.0)))
 
     async def _trail_price(self, symbol: str) -> Decimal:
         """Price the trailing stop follows: TRAIL_PRICE_TYPE=LAST (default, real-time WS ticker) or MARK.
@@ -133,7 +141,7 @@ class Monitor:
                     await self._guard_tick()
             except Exception:
                 log.exception("guard loop")
-            await asyncio.sleep(max(3.0, _env_float("AUTO_GUARD_POLL_SEC", 5.0)))
+            await asyncio.sleep(max(T.positive("AUTO_GUARD_MIN_POLL_SEC"), T.num("AUTO_GUARD_POLL_SEC")))
 
     async def _guard_tick(self):
         be_roi = _env_float("AUTO_GUARD_BE_ROI", 15.0)
@@ -190,7 +198,7 @@ class Monitor:
                         await self._broadcast(reply, t["chat_id"])
             except Exception:
                 log.exception("tasks loop")
-            await asyncio.sleep(5)
+            await asyncio.sleep(T.positive("TASKS_POLL_SEC"))
 
     # ---------------------------------------------------------------- live account events
     async def _events_loop(self):
