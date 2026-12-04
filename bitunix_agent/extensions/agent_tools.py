@@ -101,8 +101,15 @@ def register(tools: dict[str, Tool], agent) -> None:
     # ================================================================== settings (instead of .env)
     @add("get_settings", "Show every setting (secrets masked) and where it comes from. Settings changed in chat override .env.", _obj({}))
     async def _get(ctx):
+        from ..tunables import TUNABLES, current
         chat = agent.store.all()
-        return {"settings": {k: {"value": mask(k, os.getenv(k)), "about": v, "set_in_chat": k in chat} for k, v in KNOWN.items()},
+        eff = current()
+        def row(k, v):
+            r = {"value": mask(k, os.getenv(k)), "about": v, "set_in_chat": k in chat}
+            if k in TUNABLES:
+                r.update(default=TUNABLES[k][0], effective=eff[k]["value"])
+            return r
+        return {"settings": {k: row(k, v) for k, v in KNOWN.items()},
                 "other_chat_settings": {k: mask(k, v) for k, v in chat.items() if k not in KNOWN}}
 
     @add("set_setting", "Change a setting from chat (no .env needed): API keys, LLM provider/model/key, DRY_RUN, risk limits, "

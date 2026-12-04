@@ -11,12 +11,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .. import tunables as T
 from ..config import Settings
 from ..engine.monitor import Monitor
 from ..engine.risk import RiskManager
-from ..engine.trading import TradingEngine
-from ..exchange.rest import BitunixREST
-from ..exchange.ws import BitunixWS
+from ..engine.trading import TradingEngine, funding_note
+from ..exchange.factory import exchange_name, make_clients
+from ..exchange.toobit import ToobitREST, ToobitWS
 from ..storage.db import DB
 from ..extensions.agent_tools import CustomTools, register as register_agent_tools
 from ..extensions.mcp_client import MCPManager
@@ -26,13 +27,14 @@ from ..storage.filesync import FileSync
 from .llm import LLM
 from .tools import Tool, ToolContext, ToolExecutor, build_tools
 
-log = logging.getLogger("bitunix.agent")
+log = logging.getLogger("jrock.agent")
 
-SYSTEM_PROMPT = """You are {name}, an expert crypto-futures trading agent wired directly into the user's Bitunix futures account.
+SYSTEM_PROMPT = """You are {name}, an expert crypto-futures trading agent wired directly into the user's {exchange} futures account.
 
 WHO YOU ARE
 - A sharp, fast, practical trader and engineer. You act; you do not lecture.
-- You have {n_tools} tools: every official Bitunix futures REST endpoint (api_*), smart trading tools, live WebSocket data,
+- You have {n_tools} tools: the {exchange} USDT-M futures API (api_*: v2 orders, plan orders and TP/SL; v1 market data, account,
+  positions), smart trading tools, live WebSocket data,
   analysis, scanners, alerts, schedules, risk controls, memory and a calculator.
 
 THE GOLDEN RULE: NEVER SAY "I CAN'T"
@@ -55,8 +57,10 @@ HOW YOU TRADE
 
 ANALYSIS
 - Use technical_analysis / multi_timeframe_analysis / market_snapshot / funding_scan / scan_market and real numbers.
+- Timeframes come from settings, never from habit: default interval {default_interval}; multi-timeframe set {analysis_intervals}.
+  Use other intervals only when the user names them.
 - Give a clear view (bias, key levels, invalidation, plan with entry/SL/TP and R:R). Label opinions as opinions; no guarantees.
-- get_funding_rate returns percent units (0.0083 means 0.0083%); funding history returns plain fractions.
+- {funding_note}
 
 YOU ARE A FULL AGENT, NOT ONLY A TRADER
 - You extend yourself from chat: set_setting (API keys, LLM, risk, tokens: no .env needed), add_skill / install_skill_from_url,
@@ -89,8 +93,8 @@ USER NOTES (long-term memory):
 @dataclass
 class Services:
     settings: Settings
-    rest: BitunixREST
-    ws: BitunixWS
+    rest: ToobitREST
+    ws: ToobitWS
     engine: TradingEngine
     db: DB
     executor: ToolExecutor | None = None
@@ -100,10 +104,7 @@ class Agent:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.db = DB(settings.db_path)
-        self.rest = BitunixREST(settings.bitunix_api_key, settings.bitunix_secret_key, base_url=settings.bitunix_rest_url,
-                                dry_run=settings.dry_run, proxy=settings.http_proxy)
-        self.ws = BitunixWS(settings.bitunix_api_key, settings.bitunix_secret_key, public_url=settings.bitunix_ws_public,
-                            private_url=settings.bitunix_ws_private)
+        self.rest, self.ws = make_clients(settings)   # Toobit USDT-M futures
         self.engine = TradingEngine(self.rest, self.ws, settings, RiskManager(settings))
         self.services = Services(settings, self.rest, self.ws, self.engine, self.db)
         self.tools = build_tools()
@@ -175,8 +176,16 @@ class Agent:
         s = self.settings
         if changed in (None, "DRY_RUN"):
             self.rest.dry_run = s.dry_run
-        self.rest.api_key, self.rest.secret_key = s.bitunix_api_key, s.bitunix_secret_key
-        self.ws.api_key, self.ws.secret_key = s.bitunix_api_key, s.bitunix_secret_key
+        key, secret = s.toobit_api_key, s.toobit_api_secret
+        self.rest.api_key, self.rest.secret_key = key, secret
+        try:   # live: signed-request window and the default TP/SL trigger
+            self.rest.recv_window = int(s.toobit_recv_window)
+            if s.toobit_tpsl_stop_type in ("LAST_PRICE", "MARK_PRICE"):
+                self.rest.default_stop_type = s.toobit_tpsl_stop_type
+                self.engine.default_stop_type = s.toobit_tpsl_stop_type
+        except Exception:  # noqa: BLE001
+            pass
+        self.ws.api_key, self.ws.secret_key = key, secret
         if changed is None or (changed or "").startswith("LLM_"):
             try:
                 self.llm = LLM(s.llm_provider, s.llm_api_key, s.llm_model, s.llm_base_url, s.llm_temperature) if s.llm_api_key else None
@@ -221,7 +230,9 @@ class Agent:
             skills = self.skills.prompt_block()
         except Exception as e:
             skills = f"(skills unavailable: {e})"
-        return SYSTEM_PROMPT.format(name=self.settings.agent_name, n_tools=len(self.tools), dry_run=self.rest.dry_run,
+        return SYSTEM_PROMPT.format(name=self.settings.agent_name, exchange=exchange_name(self.rest), n_tools=len(self.tools),
+                                    dry_run=self.rest.dry_run, default_interval=T.interval("DEFAULT_INTERVAL"),
+                                    analysis_intervals=", ".join(T.intervals("ANALYSIS_INTERVALS")), funding_note=funding_note(),
                                     tz=self.settings.timezone, now=now, skills=skills,
                                     notes="\n".join(f"- {k}: {v}" for k, v in notes.items()) or "(none)")
 
@@ -245,7 +256,7 @@ class Agent:
                     "No .env editing needed.")
         user = {"role": "user", "content": text}
         self.db.add_message(chat_id, user)
-        history = _trim(self.db.history(chat_id, 60))
+        history = _trim(self.db.history(chat_id, T.pos_int("CHAT_HISTORY_MESSAGES")))
         schemas = [t.schema() for t in self.tools.values()]
         ctx = ToolContext(chat_id=chat_id, services=self.services)
         reply = ""
@@ -320,7 +331,11 @@ class Agent:
         low = t.lower()
         if low in ("/settings", "settings", "show settings"):
             from ..extensions.store import KNOWN, mask
-            return "\n".join(f"{k} = {mask(k, os.getenv(k))}" for k in KNOWN if os.getenv(k))  or "No settings yet."
+            return ("\n".join(f"{k} = {mask(k, os.getenv(k))}" for k in KNOWN if os.getenv(k)) or "No settings yet.") + \
+                "\n(send 'settings all' for every behaviour setting with its value and default)"
+        if low in ("/settings all", "settings all", "show all settings"):
+            return "\n".join(f"{k} = {', '.join(v['value']) if isinstance(v['value'], list) else v['value']}"
+                             f"{'' if v['set'] else ' (default)'}" for k, v in T.current().items())
         if low in ("/restart", "restart", "restart agent"):
             await self.tools["restart_agent"].fn(None)
             return "Restarting in 3 seconds."
@@ -340,7 +355,8 @@ def _llm_error_text(e: Exception) -> str:
     return f"The language model returned an error ({type(e).__name__}: {msg[:300]}). Check LLM_PROVIDER / LLM_MODEL / LLM_API_KEY."
 
 
-def _clip(s: str, n: int = 12000) -> str:
+def _clip(s: str, n: int | None = None) -> str:
+    n = n or T.pos_int("TOOL_RESULT_MAX_CHARS")
     return s if len(s) <= n else s[:n] + f'... [truncated {len(s) - n} chars; narrow the query for the rest]'
 
 

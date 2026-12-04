@@ -5,7 +5,7 @@ Knows the rules the docs spread across pages, so the agent does not have to:
 - leverage + margin mode set before opening, only when different
 - qty from USDT notional, margin, or risk-to-stop; rounded to basePrecision; min/max volume
 - price rounded to quotePrecision; priceProtectScope band; TP/SL direction checks vs mark/entry/liq
-- orders above maxLimit/maxMarket volume split into batch_order chunks of <= 5
+- orders above maxLimit/maxMarket volume split into batch_order chunks of <= ORDER_BATCH_CHUNK (default 5)
 - full close via flash_close_position, partial close via place_order, HEDGE mode
 - position TP/SL vs partial TP/SL chosen automatically; existing ones modified instead of duplicated
 """
@@ -16,16 +16,15 @@ import logging
 from decimal import Decimal
 from typing import Any
 
+from .. import tunables as T
 from ..config import Settings
-from ..exchange.errors import BitunixAPIError
-from ..exchange.rest import BitunixREST
-from ..exchange.symbols import D, SymbolCache, normalize_symbol
-from ..exchange.validation import fmt_decimal
-from ..exchange.ws import BitunixWS
+from ..exchange.errors import ExchangeAPIError
+from ..exchange.symbols import D, SymbolCache, fmt_decimal, normalize_symbol
+from ..exchange.toobit.rest import covers_position
 from . import indicators
 from .risk import RiskManager
 
-log = logging.getLogger("bitunix.engine")
+log = logging.getLogger("jrock.engine")
 
 LONG_ALIASES = {"LONG", "BUY", "BULL", "UP", "L"}
 SHORT_ALIASES = {"SHORT", "SELL", "BEAR", "DOWN", "S"}
@@ -50,12 +49,15 @@ def pos_direction(pos: dict) -> str:
 
 
 class TradingEngine:
-    def __init__(self, rest: BitunixREST, ws: BitunixWS | None, settings: Settings, risk: RiskManager | None = None):
+    def __init__(self, rest: Any, ws: Any | None, settings: Settings, risk: RiskManager | None = None):
         self.rest = rest
         self.ws = ws
         self.s = settings
         self.symbols = SymbolCache(rest)
         self.risk = risk or RiskManager(settings)
+        # TP/SL trigger used when a call names none: the Toobit client's TOOBIT_TPSL_STOP_TYPE (default LAST_PRICE).
+        dst = getattr(rest, "default_stop_type", None)
+        self.default_stop_type = dst if isinstance(dst, str) and dst else "LAST_PRICE"
 
     # ------------------------------------------------------------------ reads
     async def account(self) -> dict:
@@ -93,8 +95,8 @@ class TradingEngine:
 
     async def overview(self) -> dict:
         acct, pos, orders, tpsl = await asyncio.gather(
-            self.account(), self.positions(), self.rest.get_pending_orders(limit=100),
-            self.rest.get_pending_tpsl_orders(limit=100), return_exceptions=True)
+            self.account(), self.positions(), self.rest.get_pending_orders(limit=T.pos_int("OVERVIEW_ORDERS_LIMIT")),
+            self.rest.get_pending_tpsl_orders(limit=T.pos_int("OVERVIEW_ORDERS_LIMIT")), return_exceptions=True)
         def ok(x):
             return {"error": str(x)} if isinstance(x, Exception) else x
         return {"account": ok(acct), "positions": ok(pos), "open_orders": ok(orders), "tpsl_orders": ok(tpsl),
@@ -104,9 +106,10 @@ class TradingEngine:
         symbol = normalize_symbol(symbol)
         rules = await self.symbols.get(symbol)
         tick, fr, depth = await asyncio.gather(self.rest.get_tickers(symbols=symbol), self.rest.get_funding_rate(symbol=symbol),
-                                               self.rest.get_depth(symbol=symbol, limit="50"))
+                                               self.rest.get_depth(symbol=symbol, limit=str(T.pos_int("SNAPSHOT_DEPTH_LIMIT"))))
         t = tick[0] if tick else {}
-        bids = sum(D(q) for _, q in depth["bids"][:20]); asks = sum(D(q) for _, q in depth["asks"][:20])
+        lv = T.pos_int("SNAPSHOT_IMBALANCE_LEVELS")
+        bids = sum(D(q) for _, q in depth["bids"][:lv]); asks = sum(D(q) for _, q in depth["asks"][:lv])
         best_bid, best_ask = D(depth["bids"][0][0]), D(depth["asks"][0][0])
         last, opn = D(t.get("lastPrice") or t.get("last")), D(t.get("open") or 0)
         return {
@@ -114,29 +117,42 @@ class TradingEngine:
             "change_24h_pct": round(float((last / opn - 1) * 100), 3) if opn else None,
             "high_24h": t.get("high"), "low_24h": t.get("low"), "base_vol_24h": t.get("baseVol"), "quote_vol_24h": t.get("quoteVol"),
             "funding_rate_raw": fr.get("fundingRate"),
-            "funding_note": "get_funding_rate returns the rate in percent units on the live API (e.g. 0.0083 = 0.0083%); funding history returns a plain fraction.",
+            "funding_note": funding_note(),
             "funding_interval_h": fr.get("fundingInterval"), "next_funding_time": fr.get("nextFundingTime"),
             "best_bid": str(best_bid), "best_ask": str(best_ask), "spread_bps": round(float((best_ask - best_bid) / best_ask * 10000), 3),
-            "book_imbalance_top20": round(float((bids - asks) / (bids + asks)), 4) if bids + asks else None,
+            f"book_imbalance_top{lv}": round(float((bids - asks) / (bids + asks)), 4) if bids + asks else None,
             "rules": {"minTradeVolume": str(rules.min_trade_volume), "basePrecision": rules.base_precision,
                       "quotePrecision": rules.quote_precision, "maxLeverage": rules.max_leverage, "minLeverage": rules.min_leverage,
                       "maxLimitOrderVolume": str(rules.max_limit_order_volume), "maxMarketOrderVolume": str(rules.max_market_order_volume),
                       "priceProtectScope": str(rules.price_protect_scope), "symbolStatus": rules.symbol_status, "isApiSupported": rules.is_api_supported},
         }
 
-    async def technical_analysis(self, symbol: str, interval: str = "1h", limit: int = 200, kline_type: str = "LAST_PRICE") -> dict:
+    async def technical_analysis(self, symbol: str, interval: str | None = None, limit: int | None = None,
+                                 kline_type: str | None = None) -> dict:
+        """interval / limit / kline_type default to DEFAULT_INTERVAL / TA_CANDLES / TA_KLINE_TYPE (capped at TA_MAX_CANDLES)."""
         symbol = normalize_symbol(symbol)
-        candles = await self.rest.get_kline(symbol=symbol, interval=interval, limit=min(limit, 200), type=kline_type)
+        interval = interval or T.interval("DEFAULT_INTERVAL")
+        limit = min(int(limit or T.pos_int("TA_CANDLES")), T.pos_int("TA_MAX_CANDLES"))
+        kline_type = kline_type or T.text("TA_KLINE_TYPE")
+        candles = await self.rest.get_kline(symbol=symbol, interval=interval, limit=limit, type=kline_type)
         out = indicators.summarize(candles)
         out.update({"symbol": symbol, "interval": interval, "first_open_time": candles[0]["time"] if candles else None,
                     "last_open_time": candles[-1]["time"] if candles else None})
         return out
 
-    async def multi_timeframe(self, symbol: str, intervals=("15m", "1h", "4h", "1d")) -> dict:
+    async def multi_timeframe(self, symbol: str, intervals=None) -> dict:
+        """Technical analysis on every interval of ANALYSIS_INTERVALS (default 1m,5m,15m), or the ones given."""
+        if isinstance(intervals, str):
+            intervals = [x.strip() for x in intervals.split(",") if x.strip()]
+        intervals = list(intervals or T.intervals("ANALYSIS_INTERVALS"))
         res = await asyncio.gather(*(self.technical_analysis(symbol, iv) for iv in intervals), return_exceptions=True)
         return {iv: (r if not isinstance(r, Exception) else {"error": str(r)}) for iv, r in zip(intervals, res)}
 
-    async def scan_market(self, top: int = 15, sort_by: str = "change", min_quote_vol: float = 1_000_000) -> list[dict]:
+    async def scan_market(self, top: int | None = None, sort_by: str | None = None, min_quote_vol: float | None = None) -> list[dict]:
+        """Defaults: SCAN_TOP, SCAN_SORT_BY, SCAN_MIN_QUOTE_VOL."""
+        top = int(top or T.pos_int("SCAN_TOP"))
+        sort_by = sort_by or T.text("SCAN_SORT_BY")
+        min_quote_vol = T.num("SCAN_MIN_QUOTE_VOL") if min_quote_vol is None else min_quote_vol
         tickers = await self.rest.get_tickers()
         rows = []
         for t in tickers or []:
@@ -152,7 +168,8 @@ class TradingEngine:
                "volatility": lambda r: r["range_pct"]}.get(sort_by, lambda r: abs(r["change_pct"]))
         return sorted(rows, key=key, reverse=True)[:top]
 
-    async def funding_scan(self, top: int = 15) -> dict:
+    async def funding_scan(self, top: int | None = None) -> dict:
+        top = int(top or T.pos_int("FUNDING_SCAN_TOP"))
         data = await self.rest.get_funding_rate_batch()
         rows = [{"symbol": d["symbol"], "fundingRate": d["fundingRate"], "interval_h": d.get("fundingInterval"),
                  "next": d.get("nextFundingTime")} for d in data or []]
@@ -180,7 +197,7 @@ class TradingEngine:
             q, how = r / dist, f"risk {r:.4f} USDT to stop {stop_loss}"
         else:
             raise ValueError("give one of qty, notional_usdt, margin_usdt, or risk_usdt/risk_pct + stop_loss")
-        q = rules.round_qty(q, "down")
+        q = rules.round_qty(q, T.text("QTY_ROUNDING"))
         if q < rules.min_trade_volume:
             q = rules.min_trade_volume
             how += f" (raised to minTradeVolume {rules.min_trade_volume})"
@@ -228,15 +245,17 @@ class TradingEngine:
         return p
 
     # ------------------------------------------------------------------ open
-    async def open_position(self, *, symbol: str, side: str, order_type: str = "MARKET", price=None, qty=None,
+    async def open_position(self, *, symbol: str, side: str, order_type: str | None = None, price=None, qty=None,
                             notional_usdt=None, margin_usdt=None, risk_usdt=None, risk_pct=None, leverage: int | None = None,
-                            margin_mode: str | None = None, take_profit=None, stop_loss=None, tp_stop_type: str = "MARK_PRICE",
-                            sl_stop_type: str = "MARK_PRICE", tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
-                            tp_order_price=None, sl_order_price=None, effect: str = "GTC", client_id: str | None = None,
+                            margin_mode: str | None = None, take_profit=None, stop_loss=None, tp_stop_type: str | None = None,
+                            sl_stop_type: str | None = None, tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
+                            tp_order_price=None, sl_order_price=None, effect: str | None = None, client_id: str | None = None,
                             skip_risk: bool = False) -> dict:
         symbol = normalize_symbol(symbol)
         side = direction(side)
-        order_type = order_type.upper()
+        order_type = (order_type or T.text("DEFAULT_ORDER_TYPE")).upper()
+        effect = (effect or T.text("DEFAULT_TIME_IN_FORCE")).upper()
+        tp_stop_type, sl_stop_type = tp_stop_type or self.default_stop_type, sl_stop_type or self.default_stop_type
         rules = await self.symbols.get(symbol)
         mark = await self.mark_price(symbol)
         ref = D(price) if (order_type == "LIMIT" and price is not None) else mark
@@ -287,8 +306,9 @@ class TradingEngine:
             results = [res]
         else:
             results = []
-            for i in range(0, len(chunks), 5):
-                results.append(await self.rest.batch_order(symbol=symbol, orderList=[{"qty": c, **base} for c in chunks[i:i + 5]]))
+            n = T.pos_int("ORDER_BATCH_CHUNK")
+            for i in range(0, len(chunks), n):
+                results.append(await self.rest.batch_order(symbol=symbol, orderList=[{"qty": c, **base} for c in chunks[i:i + n]]))
         return {"ok": True, "symbol": symbol, "direction": side, "qty": fmt_decimal(q), "sizing": how, "order_type": order_type,
                 "price": str(price) if price is not None else f"market (~{mark})", "leverage": lev, "take_profit": str(tp) if tp else None,
                 "stop_loss": str(sl) if sl else None, "chunks": [fmt_decimal(c) for c in chunks], "setup": setup, "result": results,
@@ -297,8 +317,9 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ close
     async def close_position(self, *, symbol: str, side: str | None = None, position_id: str | None = None,
-                             percent: float | None = None, qty=None, order_type: str = "MARKET", price=None) -> dict:
+                             percent: float | None = None, qty=None, order_type: str | None = None, price=None) -> dict:
         symbol = normalize_symbol(symbol)
+        order_type = (order_type or T.text("DEFAULT_ORDER_TYPE")).upper()
         pos = await self.find_position(symbol, side, position_id)
         if not pos:
             return {"ok": False, "problems": [f"No open position on {symbol}" + (f" side {side}" if side else "")],
@@ -309,14 +330,14 @@ class TradingEngine:
             res = await self.rest.flash_close_position(positionId=pos["positionId"])
             return {"ok": True, "method": "flash_close_position", "position": pos, "result": res}
         q = D(qty) if qty is not None else pqty * D(percent) / 100
-        q = min(rules.round_qty(q, "down"), pqty)
+        q = min(rules.round_qty(q, T.text("QTY_ROUNDING")), pqty)
         if q <= 0:
             return {"ok": False, "problems": [f"close qty rounds to 0 (basePrecision {rules.base_precision})"]}
         is_long = pos_is_long(pos)
         common: dict[str, Any] = {"symbol": symbol, "qty": q, "orderType": order_type.upper()}
         if order_type.upper() == "LIMIT":
             common["price"] = rules.round_price(price)
-            common["effect"] = "GTC"
+            common["effect"] = T.text("DEFAULT_TIME_IN_FORCE")
         # official HEDGE table: close long = side BUY + tradeSide CLOSE; close short = side SELL + tradeSide CLOSE (+ positionId)
         used = {**common, "side": "BUY" if is_long else "SELL", "tradeSide": "CLOSE", "positionId": pos["positionId"]}
         res = await self.rest.place_order(**used)
@@ -337,15 +358,16 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ TP/SL
     async def set_tpsl(self, *, symbol: str, side: str | None = None, position_id: str | None = None, take_profit=None,
-                       stop_loss=None, qty=None, percent: float | None = None, tp_stop_type: str = "MARK_PRICE",
-                       sl_stop_type: str = "MARK_PRICE", tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
+                       stop_loss=None, qty=None, percent: float | None = None, tp_stop_type: str | None = None,
+                       sl_stop_type: str | None = None, tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
                        tp_order_price=None, sl_order_price=None) -> dict:
         symbol = normalize_symbol(symbol)
+        tp_stop_type, sl_stop_type = tp_stop_type or self.default_stop_type, sl_stop_type or self.default_stop_type
         if isinstance(take_profit, (list, tuple)):
             return await self.set_tp_ladder(symbol=symbol, prices=list(take_profit), side=side, position_id=position_id,
                                             tp_stop_type=tp_stop_type, stop_loss=stop_loss, sl_stop_type=sl_stop_type)
         if take_profit is None and stop_loss is None:
-            return {"ok": False, "problems": ["give take_profit and/or stop_loss (30006)"]}
+            return {"ok": False, "problems": ["give take_profit and/or stop_loss"]}
         pos = await self.find_position(symbol, side, position_id)
         if not pos:
             return {"ok": False, "problems": [f"no open position on {symbol}"], "hint": "TP/SL needs a positionId; open the position first or attach tp/sl to the order."}
@@ -361,25 +383,19 @@ class TradingEngine:
             tp_order_type.upper() == "LIMIT" or sl_order_type.upper() == "LIMIT"
         if not partial:
             existing = [o for o in (await self.rest.get_pending_tpsl_orders(symbol=symbol, positionId=pid) or [])
-                        if not o.get("tpQty") and not o.get("slQty")]
+                        if not o.get("trailing") and covers_position(o, pos.get("qty"))]
             args = {"symbol": symbol, "positionId": pid}
             if tp is not None:
                 args.update(tpPrice=tp, tpStopType=tp_stop_type)
             if sl is not None:
                 args.update(slPrice=sl, slStopType=sl_stop_type)
-            try:
-                if existing:
-                    res = await self.rest.modify_position_tpsl_order(**args)
-                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
-                res = await self.rest.place_position_tpsl_order(**args)
-                return {"ok": True, "method": "place_position_tpsl_order", "result": res}
-            except BitunixAPIError as e:
-                if not existing and e.code in (10002, 30011, 40004):
-                    res = await self.rest.modify_position_tpsl_order(**args)  # one position TP/SL per position: modify it
-                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
-                raise
+            if existing:   # one whole-position TP/SL per position: amend it (a missing leg is added by the client)
+                res = await self.rest.modify_position_tpsl_order(**args)
+                return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
+            res = await self.rest.place_position_tpsl_order(**args)
+            return {"ok": True, "method": "place_position_tpsl_order", "result": res}
         q = D(qty) if qty is not None else D(pos["qty"]) * D(percent if percent is not None else 100) / 100
-        q = min(rules.round_qty(q), D(pos["qty"]))
+        q = min(rules.round_qty(q, T.text("QTY_ROUNDING")), D(pos["qty"]))
         args = {"symbol": symbol, "positionId": pid}
         if tp is not None:
             args.update(tpPrice=tp, tpStopType=tp_stop_type, tpOrderType=tp_order_type, tpQty=q)
@@ -393,13 +409,14 @@ class TradingEngine:
         return {"ok": True, "method": "place_tpsl_order", "qty": fmt_decimal(q), "result": res}
 
     async def set_tp_ladder(self, *, symbol: str, prices, percents=None, side: str | None = None,
-                            position_id: str | None = None, tp_stop_type: str = "MARK_PRICE", stop_loss=None,
-                            sl_stop_type: str = "MARK_PRICE") -> dict:
+                            position_id: str | None = None, tp_stop_type: str | None = None, stop_loss=None,
+                            sl_stop_type: str | None = None) -> dict:
         """Take-profit ladder: one PARTIAL TP order per price (place_tpsl_order with tpQty), so the rungs never
         replace each other. percents = share of the position per rung (default equal split); the last rung takes
         what is left after rounding, and a rung smaller than minTradeVolume is merged into the next one.
         stop_loss (optional) goes on the whole-position TP/SL order."""
         symbol = normalize_symbol(symbol)
+        tp_stop_type, sl_stop_type = tp_stop_type or self.default_stop_type, sl_stop_type or self.default_stop_type
         if isinstance(prices, (int, float, str, Decimal)):
             prices = [prices]
         prices = [p for p in (prices or []) if p not in (None, "")]
@@ -427,7 +444,7 @@ class TradingEngine:
         minq = D(rules.min_trade_volume or 0)
         qtys, used = [], D(0)
         for i, sh in enumerate(shares):
-            q = total - used if i == n - 1 else rules.round_qty(total * sh / D(sum(shares)))
+            q = total - used if i == n - 1 else rules.round_qty(total * sh / D(sum(shares)), T.text("QTY_ROUNDING"))
             q = min(q, total - used)
             qtys.append(q)
             used += q
@@ -453,7 +470,7 @@ class TradingEngine:
                 res = await self.rest.place_tpsl_order(symbol=symbol, positionId=pid, tpPrice=tp, tpStopType=tp_stop_type,
                                                        tpOrderType="MARKET", tpQty=fmt_decimal(q))
                 placed.append({"tp": str(tp), "qty": fmt_decimal(q), "result": res})
-            except BitunixAPIError as e:
+            except ExchangeAPIError as e:
                 errors.append({"tp": str(tp), "qty": fmt_decimal(q), "error": str(e)})
         sl_res = None
         if stop_loss is not None:
@@ -480,8 +497,10 @@ class TradingEngine:
             return stops[0]
         return max(stops) if long else min(stops)
 
-    async def move_stop_to_breakeven(self, symbol: str, side: str | None = None, offset_pct: float = 0.05,
-                                     position_id: str | None = None, sl_stop_type: str = "MARK_PRICE") -> dict:
+    async def move_stop_to_breakeven(self, symbol: str, side: str | None = None, offset_pct: float | None = None,
+                                     position_id: str | None = None, sl_stop_type: str | None = None) -> dict:
+        if offset_pct is None:
+            offset_pct = T.num("BREAKEVEN_OFFSET_PCT")
         pos = await self.find_position(symbol, side, position_id)
         if not pos:
             return {"ok": False, "problems": ["no position"]}
@@ -500,29 +519,31 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ ladders
     async def ladder_orders(self, *, symbol: str, side: str, total_qty=None, total_notional_usdt=None, price_from, price_to,
-                            count: int = 5, leverage: int | None = None, take_profit=None, stop_loss=None) -> dict:
-        """Scale in with up to N limit orders evenly spaced between two prices (batch_order, 5 per request)."""
+                            count: int | None = None, leverage: int | None = None, take_profit=None, stop_loss=None) -> dict:
+        """Scale in with up to N limit orders evenly spaced between two prices (batch_order, ORDER_BATCH_CHUNK per request)."""
         symbol = normalize_symbol(symbol)
         side = direction(side)
+        count = int(count or T.pos_int("LADDER_COUNT"))
         rules = await self.symbols.get(symbol)
         p0, p1 = D(price_from), D(price_to)
         prices = [rules.round_price(p0 + (p1 - p0) * i / max(count - 1, 1)) for i in range(count)]
         avg = sum(prices) / len(prices)
         tq = D(total_qty) if total_qty is not None else D(total_notional_usdt) / avg
-        each = rules.round_qty(tq / count)
+        each = rules.round_qty(tq / count, T.text("QTY_ROUNDING"))
         if each < rules.min_trade_volume:
             return {"ok": False, "problems": [f"each order {each} < minTradeVolume {rules.min_trade_volume}; use fewer orders or more size"]}
         await self.ensure_leverage_and_mode(symbol, leverage, None)
         orders = []
         for p in prices:
             o: dict[str, Any] = {"qty": each, "price": p, "side": "BUY" if side == "LONG" else "SELL", "tradeSide": "OPEN",
-                                 "orderType": "LIMIT", "effect": "GTC"}
+                                 "orderType": "LIMIT", "effect": T.text("DEFAULT_TIME_IN_FORCE")}
             if take_profit is not None:
-                o.update(tpPrice=rules.round_price(take_profit), tpStopType="MARK_PRICE", tpOrderType="MARKET")
+                o.update(tpPrice=rules.round_price(take_profit), tpStopType=self.default_stop_type, tpOrderType="MARKET")
             if stop_loss is not None:
-                o.update(slPrice=rules.round_price(stop_loss), slStopType="MARK_PRICE", slOrderType="MARKET")
+                o.update(slPrice=rules.round_price(stop_loss), slStopType=self.default_stop_type, slOrderType="MARKET")
             orders.append(o)
-        results = [await self.rest.batch_order(symbol=symbol, orderList=orders[i:i + 5]) for i in range(0, len(orders), 5)]
+        n = T.pos_int("ORDER_BATCH_CHUNK")
+        results = [await self.rest.batch_order(symbol=symbol, orderList=orders[i:i + n]) for i in range(0, len(orders), n)]
         return {"ok": True, "prices": [str(p) for p in prices], "qty_each": str(each), "results": results}
 
     # ------------------------------------------------------------------ risk math
@@ -532,7 +553,7 @@ class TradingEngine:
         tiers = await self.rest.get_position_tiers(symbol=symbol)
         entry, qty = D(entry), D(qty)
         notional = entry * qty
-        mmr = D("0.005")
+        mmr = D(str(T.num("LIQ_DEFAULT_MMR")))
         for t in tiers or []:
             if D(t["startValue"]) <= notional <= D(t["endValue"]):
                 mmr = D(t["maintenanceMarginRate"]); break
@@ -540,6 +561,13 @@ class TradingEngine:
         liq = entry * (1 - im + mmr) if direction(side) == "LONG" else entry * (1 + im - mmr)
         return {"symbol": symbol, "estimated_liq_price": str(liq.quantize(D("0.0001"))), "maintenance_margin_rate": str(mmr),
                 "notional": str(notional), "note": "Estimate for isolated margin, excluding fees and funding."}
+
+
+def funding_note() -> str:
+    if T.text("FUNDING_RATE_UNIT") == "percent":
+        return ("get_funding_rate fundingRate is in percent units (0.0083 = 0.0083%; FUNDING_RATE_UNIT=percent); "
+                "funding history returns a plain fraction.")
+    return "get_funding_rate fundingRate is a plain fraction (FUNDING_RATE_UNIT=fraction), like funding history."
 
 
 def _split(q: Decimal, max_vol: Decimal, rules) -> list[Decimal]:

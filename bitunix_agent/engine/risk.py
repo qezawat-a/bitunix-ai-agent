@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 
+from .. import tunables as T
 from ..config import Settings
 
 
@@ -60,7 +61,7 @@ class RiskManager:
             v.violations.append(f"Daily loss limit {self.s.daily_loss_limit} reached ({self.realized_today:.2f}).")
         if stop_loss is None:
             v.warnings.append("No stop loss on this trade.")
-        if leverage >= 25:
+        if leverage >= T.num("RISK_HIGH_LEVERAGE_WARN"):
             v.warnings.append(f"High leverage {leverage}x: a {100 / leverage:.2f}% move against you wipes the initial margin.")
         v.ok = not v.violations
         v.adjusted = adj

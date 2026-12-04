@@ -106,7 +106,10 @@ class DB:
         self._x("INSERT INTO confirmations VALUES (?,?,?,?,?,?,?)", (cid, chat_id, tool, json.dumps(args, default=str), summary, time.time(), 0))
         return cid
 
-    def take_confirmation(self, cid: str, chat_id: str, ttl: int = 600) -> dict | None:
+    def take_confirmation(self, cid: str, chat_id: str, ttl: float | None = None) -> dict | None:
+        if ttl is None:
+            from .. import tunables
+            ttl = tunables.num("CONFIRM_TTL_SEC")
         rows = self._x("SELECT * FROM confirmations WHERE id=? AND chat_id=? AND used=0", (cid, chat_id))
         if not rows or time.time() - rows[0]["created"] > ttl:
             return None
@@ -114,7 +117,10 @@ class DB:
         r = dict(rows[0]); r["args"] = json.loads(r["args"])
         return r
 
-    def pending_confirmations(self, chat_id: str, ttl: int = 600) -> list[dict]:
+    def pending_confirmations(self, chat_id: str, ttl: float | None = None) -> list[dict]:
+        if ttl is None:
+            from .. import tunables
+            ttl = tunables.num("CONFIRM_TTL_SEC")
         rows = self._x("SELECT * FROM confirmations WHERE chat_id=? AND used=0 AND created>?", (chat_id, time.time() - ttl))
         return [dict(r) for r in rows]
 

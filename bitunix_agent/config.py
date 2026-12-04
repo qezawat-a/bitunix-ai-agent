@@ -44,20 +44,28 @@ def _list(name: str) -> list[str]:
     return [x.strip() for x in os.getenv(name, "").split(",") if x.strip()]
 
 
-def _bitunix_proxy() -> str | None:
-    """BITUNIX_PROXY, unless it points at this agent's own HTTP API port (a common copy-paste mistake that gives 404s)."""
-    p = (os.getenv("BITUNIX_PROXY") or "").split("#")[0].strip()
+def _proxy_setting(name: str = "TOOBIT_PROXY") -> str | None:
+    """TOOBIT_PROXY, unless it points at this agent's own HTTP API port (a common copy-paste mistake that gives 404s)."""
+    p = (os.getenv(name) or "").split("#")[0].strip()
     if not p:
         return None
+    if p.lower() in ("direct", "none", "off", "no"):
+        return "direct"   # force a direct connection (ignore HTTPS_PROXY / HTTP_PROXY from the environment)
     if "://" not in p:
         p = "http://" + p
     import re as _re
     m = _re.match(r"^\w+://(?:[^@/]*@)?(127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)", p)
     own = (os.getenv("API_PORT") or "8080").split("#")[0].strip()
     if m and m.group(2) == own:
-        print(f"BITUNIX_PROXY={p} is J-Rock's own API port, not a VPN proxy. Ignoring it and connecting directly.")
+        print(f"{name}={p} is J-Rock's own API port, not a VPN proxy. Ignoring it and connecting directly.")
         return None
     return p
+
+
+
+def _s(name: str, default: str) -> str:
+    v = os.getenv(name)
+    return default if v is None or not v.split("#", 1)[0].strip() else v.split("#", 1)[0].strip().strip("\"'")
 
 
 def _api_port() -> int:
@@ -88,15 +96,17 @@ def _api_host() -> str:
 
 @dataclass
 class Settings:
-    # ---------------- Bitunix
-    bitunix_api_key: str = field(default_factory=lambda: os.getenv("BITUNIX_API_KEY", ""))
-    bitunix_secret_key: str = field(default_factory=lambda: os.getenv("BITUNIX_SECRET_KEY", ""))
-    bitunix_rest_url: str = field(default_factory=lambda: os.getenv("BITUNIX_REST_URL", "https://fapi.bitunix.com"))
-    bitunix_ws_public: str = field(default_factory=lambda: os.getenv("BITUNIX_WS_PUBLIC", "wss://fapi.bitunix.com/public/"))
-    bitunix_ws_private: str = field(default_factory=lambda: os.getenv("BITUNIX_WS_PRIVATE", "wss://fapi.bitunix.com/private/"))
+    # ---------------- Toobit USDT-M futures (the only exchange)
     margin_coin: str = field(default_factory=lambda: os.getenv("MARGIN_COIN", "USDT"))
-    http_proxy: str | None = field(default_factory=lambda: _bitunix_proxy())
     dry_run: bool = field(default_factory=lambda: _b("DRY_RUN", True))
+    toobit_api_key: str = field(default_factory=lambda: os.getenv("TOOBIT_API_KEY", ""))
+    toobit_api_secret: str = field(default_factory=lambda: os.getenv("TOOBIT_API_SECRET", ""))
+    toobit_rest_url: str = field(default_factory=lambda: _s("TOOBIT_REST_URL", "https://api.toobit.com"))
+    toobit_ws_url: str = field(default_factory=lambda: _s("TOOBIT_WS_URL", "wss://stream.toobit.com"))
+    toobit_recv_window: int = field(default_factory=lambda: int(_f("TOOBIT_RECV_WINDOW", 5000)))
+    toobit_tpsl_stop_type: str = field(default_factory=lambda: _s("TOOBIT_TPSL_STOP_TYPE", "LAST_PRICE").upper())
+    toobit_listenkey_keepalive_min: float = field(default_factory=lambda: _f("TOOBIT_LISTENKEY_KEEPALIVE_MIN", 30))
+    toobit_proxy: str | None = field(default_factory=lambda: _proxy_setting("TOOBIT_PROXY"))
 
     # ---------------- LLM
     llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "openai"))   # openai|anthropic|deepseek|openrouter|dashscope|custom
@@ -135,9 +145,11 @@ class Settings:
     timezone: str = field(default_factory=lambda: os.getenv("TIMEZONE", "Asia/Tehran"))
     watch_symbols: list[str] = field(default_factory=lambda: _list("WATCH_SYMBOLS") or ["BTCUSDT", "ETHUSDT"])
 
+    exchange = "toobit"   # not a setting: J-Rock is Toobit-only (read-only marker for logs and prompts)
+
     @property
     def has_keys(self) -> bool:
-        return bool(self.bitunix_api_key and self.bitunix_secret_key)
+        return bool(self.toobit_api_key and self.toobit_api_secret)
 
 
 settings = Settings()

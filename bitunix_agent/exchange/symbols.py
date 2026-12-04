@@ -3,12 +3,30 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal, InvalidOperation
 from typing import Any
 
 
 def D(x: Any) -> Decimal:
     return Decimal(str(x))
+
+
+def fmt_decimal(v: Any) -> str:
+    """Number -> plain decimal string (never scientific notation, no trailing zeros)."""
+    if isinstance(v, bool):
+        raise TypeError("bool is not a number")
+    if isinstance(v, str):
+        s = v.strip()
+        try:
+            d = Decimal(s)
+        except InvalidOperation:
+            return s  # non-numeric string (ids, symbols) pass through
+    else:
+        d = Decimal(str(v))
+    s = format(d.normalize(), "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s or "0"
 
 
 @dataclass
@@ -76,25 +94,25 @@ class SymbolRules:
         return D(price).quantize(self.price_step, rounding=r)
 
     def price_band(self, mark_price: Any) -> tuple[Decimal, Decimal]:
-        """(min sell price, max buy price) from priceProtectScope, per the official example."""
+        """(min sell price, max buy price) from priceProtectScope (Toobit LIMIT_TRADING filter)."""
         m = D(mark_price)
         return m * (1 - self.price_protect_scope), m * (1 + self.price_protect_scope)
 
     def check_order(self, qty: Any, price: Any | None, order_type: str, side: str, mark_price: Any | None) -> list[str]:
-        """Pre-flight checks mirroring error codes 20008/20012/20015/30013/30014/30015/30017."""
+        """Pre-flight checks on the contract rules (status, API trading, min/max qty, precision, price band)."""
         problems = []
         q = D(qty)
         if self.symbol_status != "OPEN":
-            problems.append(f"{self.symbol} status is {self.symbol_status} (20012)")
+            problems.append(f"{self.symbol} status is {self.symbol_status}")
         if not self.is_api_supported:
-            problems.append(f"{self.symbol} has API trading disabled (20015)")
+            problems.append(f"{self.symbol} has API trading disabled")
         if q < self.min_trade_volume:
-            problems.append(f"qty {q} < minTradeVolume {self.min_trade_volume} (30017)")
+            problems.append(f"qty {q} < minTradeVolume {self.min_trade_volume}")
         if q != self.round_qty(q):
             problems.append(f"qty {q} has more than basePrecision={self.base_precision} decimals")
         mx = self.max_limit_order_volume if order_type == "LIMIT" else self.max_market_order_volume
         if mx and q > mx:
-            problems.append(f"qty {q} > max {order_type} order volume {mx} (30013/30039): split it")
+            problems.append(f"qty {q} > max {order_type} order volume {mx}: split it")
         if price is not None:
             p = D(price)
             if p != self.round_price(p):
@@ -103,18 +121,29 @@ class SymbolRules:
                 lo, hi = self.price_band(mark_price)
                 # protect band only bites for marketable prices; a resting buy below mark / sell above mark is fine
                 if side == "BUY" and p > hi:
-                    problems.append(f"buy price {p} > max buy price {hi:.{self.quote_precision}f} (30014)")
+                    problems.append(f"buy price {p} > max buy price {hi:.{self.quote_precision}f}")
                 if side == "SELL" and p < lo:
-                    problems.append(f"sell price {p} < min sell price {lo:.{self.quote_precision}f} (30015)")
+                    problems.append(f"sell price {p} < min sell price {lo:.{self.quote_precision}f}")
         return problems
 
 
 class SymbolCache:
-    def __init__(self, rest, ttl_sec: int = 600):
+    def __init__(self, rest, ttl_sec: float | None = None):
         self.rest = rest
-        self.ttl = ttl_sec
+        self._ttl = ttl_sec   # None = TOOBIT_SPEC_TTL_SEC, read live
         self._rules: dict[str, SymbolRules] = {}
         self._loaded = 0.0
+
+    @property
+    def ttl(self) -> float:
+        if self._ttl is not None:
+            return self._ttl
+        from .. import tunables
+        return tunables.num("TOOBIT_SPEC_TTL_SEC")
+
+    @ttl.setter
+    def ttl(self, v: float | None) -> None:
+        self._ttl = v
 
     async def refresh(self) -> None:
         data = await self.rest.get_trading_pairs()
@@ -129,7 +158,7 @@ class SymbolCache:
             await self.refresh()
         if symbol not in self._rules:
             close = [s for s in self._rules if symbol.replace("USDT", "") in s][:8]
-            raise KeyError(f"symbol {symbol} not found on Bitunix futures. Similar: {close}")
+            raise KeyError(f"symbol {symbol} not found on Toobit USDT-M futures. Similar: {close}")
         return self._rules[symbol]
 
     async def all(self) -> dict[str, SymbolRules]:

@@ -145,33 +145,52 @@ def swing_levels(h, l, lookback: int = 5, count: int = 3):
     return highs[-count:], lows[-count:]
 
 
-def summarize(candles: list[dict]) -> dict:
-    """Full indicator snapshot from REST get_kline output."""
+def ta_params() -> dict:
+    """Indicator parameters from the settings (TA_*), read live."""
+    from .. import tunables as T
+    i = T.pos_int
+    return {"ema_fast": i("TA_EMA_FAST"), "ema_mid": i("TA_EMA_MID"), "ema_slow": i("TA_EMA_SLOW"), "rsi": i("TA_RSI_PERIOD"),
+            "macd_fast": i("TA_MACD_FAST"), "macd_slow": i("TA_MACD_SLOW"), "macd_signal": i("TA_MACD_SIGNAL"),
+            "bb_period": i("TA_BB_PERIOD"), "bb_std": T.positive("TA_BB_STD"), "atr": i("TA_ATR_PERIOD"),
+            "stochrsi": i("TA_STOCHRSI_PERIOD"), "stochrsi_k": i("TA_STOCHRSI_K"), "stochrsi_d": i("TA_STOCHRSI_D"),
+            "adx": i("TA_ADX_PERIOD"), "swing_lookback": i("TA_SWING_LOOKBACK"), "swing_count": i("TA_SWING_COUNT"),
+            "min_candles": i("TA_MIN_CANDLES")}
+
+
+def summarize(candles: list[dict], params: dict | None = None) -> dict:
+    """Full indicator snapshot from REST get_kline output. Periods come from params (default: the TA_* settings);
+    output keys carry the period (ema20, rsi14, atr14, adx14 with the defaults)."""
+    P = {**ta_params(), **(params or {})}
     o = [float(c["open"]) for c in candles]
     h = [float(c["high"]) for c in candles]
     l = [float(c["low"]) for c in candles]
     c = [float(x["close"]) for x in candles]
     v = [float(x.get("baseVol") or 0) for x in candles]
-    if len(c) < 30:
-        return {"error": f"need >= 30 candles, got {len(c)}"}
+    if len(c) < P["min_candles"]:
+        return {"error": f"need >= {P['min_candles']} candles (TA_MIN_CANDLES), got {len(c)}"}
     last = c[-1]
-    e20, e50, e200 = ema(c, 20)[-1], ema(c, 50)[-1] if len(c) >= 50 else None, ema(c, 200)[-1] if len(c) >= 200 else None
-    m, s, hist = macd(c)
-    up, mid, lo = bollinger(c)
-    a = atr(h, l, c)[-1]
-    k, d = stoch_rsi(c)
-    rh, rl = swing_levels(h, l)
-    trend = "up" if e50 and last > e20 > e50 else "down" if e50 and last < e20 < e50 else "range"
+    nf, nm, ns = P["ema_fast"], P["ema_mid"], P["ema_slow"]
+    def last_ema(n):
+        return ema(c, n)[-1] if len(c) >= n else None
+    e_f, e_m, e_s = last_ema(nf), last_ema(nm), last_ema(ns)
+    m, s, hist = macd(c, P["macd_fast"], P["macd_slow"], P["macd_signal"])
+    up, mid, lo = bollinger(c, P["bb_period"], P["bb_std"])
+    a = atr(h, l, c, P["atr"])[-1]
+    k, d = stoch_rsi(c, P["stochrsi"], P["stochrsi_k"], P["stochrsi_d"])
+    rh, rl = swing_levels(h, l, P["swing_lookback"], P["swing_count"])
+    trend = ("up" if e_m and e_f and last > e_f > e_m else "down" if e_m and e_f and last < e_f < e_m else "range")
     def r(x, p=6):
         return None if x is None else round(x, p)
+    rs = rsi(c, P["rsi"])
     return {
         "last_close": last, "candles": len(c), "change_pct_window": r((last / o[0] - 1) * 100, 3),
-        "ema20": r(e20), "ema50": r(e50), "ema200": r(e200), "rsi14": r(rsi(c)[-1], 2),
+        f"ema{nf}": r(e_f), f"ema{nm}": r(e_m), f"ema{ns}": r(e_s), f"rsi{P['rsi']}": r(rs[-1] if rs else None, 2),
         "macd": r(m[-1]), "macd_signal": r(s[-1]), "macd_hist": r(hist[-1]),
         "bb_upper": r(up[-1]), "bb_mid": r(mid[-1]), "bb_lower": r(lo[-1]),
-        "atr14": r(a), "atr_pct": r(a / last * 100 if a else None, 3),
-        "stoch_rsi_k": r(k, 2), "stoch_rsi_d": r(d, 2), "adx14": r(adx(h, l, c), 2),
+        f"atr{P['atr']}": r(a), "atr_pct": r(a / last * 100 if a else None, 3),
+        "stoch_rsi_k": r(k, 2), "stoch_rsi_d": r(d, 2), f"adx{P['adx']}": r(adx(h, l, c, P["adx"]), 2),
         "vwap_window": r(vwap(h, l, c, v)[-1]),
         "recent_swing_highs": [r(x) for x in rh], "recent_swing_lows": [r(x) for x in rl],
-        "trend": trend,
+        "trend": trend, "trend_rule": f"up: close > EMA{nf} > EMA{nm}; down: close < EMA{nf} < EMA{nm}",
+        "params": P,
     }

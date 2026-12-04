@@ -7,20 +7,25 @@ from bitunix_agent.agent.core import Agent
 from bitunix_agent.config import Settings
 from bitunix_agent.engine import indicators
 from bitunix_agent.engine.trading import TradingEngine
-from bitunix_agent.exchange.rest import BitunixREST
-from bitunix_agent.exchange.ws import BitunixWS
-from tests.fake_exchange import FakeExchange
+from bitunix_agent.exchange.toobit import ToobitREST
+from tests.fake_exchange import FakeExchange, position
+
+ORDER = "/api/v2/futures/order"
+BATCH = "/api/v2/futures/batch-orders"
+LEVERAGE = "/api/v2/futures/leverage"
+TRADING_STOP = "/api/v1/futures/position/trading-stop"
+FLASH = "/api/v1/futures/flashClose"
 
 
-def make(mode="HEDGE", **s):
-    fx = FakeExchange(mode)
-    rest = BitunixREST("K", "S", transport=httpx.MockTransport(fx))
+def make(**s):
+    fx = FakeExchange()
+    rest = ToobitREST("K", "S", transport=httpx.MockTransport(fx))
     st = Settings(dry_run=False, db_path=":memory:", **s)
     return fx, rest, TradingEngine(rest, None, st)
 
 
-def posts(fx, suffix):
-    return [b for p, b in fx.posted if p.endswith(suffix)]
+def posts(fx, path):
+    return [b for p, b in fx.posted if p == path]
 
 
 @pytest.mark.asyncio
@@ -28,11 +33,12 @@ async def test_open_long_by_margin_sets_leverage_and_rounds():
     fx, rest, eng = make()
     r = await eng.open_position(symbol="btc", side="long", margin_usdt=100, leverage=20, stop_loss=59000, take_profit=62000)
     assert r["ok"], r
-    assert posts(fx, "/change_leverage")[0]["leverage"] == 20
-    o = posts(fx, "/place_order")[0]
-    # 100 * 20 / 60000 = 0.03333 -> basePrecision 4, round down
-    assert o["qty"] == "0.0333" and o["side"] == "BUY" and o["tradeSide"] == "OPEN"
-    assert o["tpStopType"] == "MARK_PRICE" and o["slPrice"] == "59000" and o["clientId"]
+    assert posts(fx, LEVERAGE)[0]["leverage"] == "20"
+    o = posts(fx, ORDER)[0]
+    # 100 * 20 / 60000 = 0.03333 BTC -> basePrecision 4, round down -> 0.0333 BTC = 333 contracts of 0.0001
+    assert o["quantity"] == "333" and o["side"] == "BUY" and o["positionSide"] == "LONG" and o["type"] == "MARKET"
+    assert o["slTriggerBy"] == "CONTRACT_PRICE" and o["tpTriggerBy"] == "CONTRACT_PRICE"   # LAST price by default
+    assert o["stopLoss"] == "59000" and o["takeProfit"] == "62000" and o["newClientOrderId"]
 
 
 @pytest.mark.asyncio
@@ -40,46 +46,65 @@ async def test_bad_tpsl_direction_is_caught_before_sending():
     fx, rest, eng = make()
     r = await eng.open_position(symbol="BTCUSDT", side="SHORT", qty=0.01, take_profit=61000)
     assert not r["ok"] and "SHORT take-profit" in r["problems"][0]
-    assert not posts(fx, "/place_order")
+    assert not posts(fx, ORDER)
 
 
 @pytest.mark.asyncio
 async def test_oversize_market_order_is_split_into_batches():
     fx, rest, eng = make()
-    r = await eng.open_position(symbol="BTCUSDT", side="LONG", qty=1.2)  # maxMarketOrderVolume 0.5
+    r = await eng.open_position(symbol="BTCUSDT", side="LONG", qty=1.2)  # max qty 0.5 BTC
     assert r["ok"] and r["chunks"] == ["0.5", "0.5", "0.2"]
-    assert len(posts(fx, "/batch_order")[0]["orderList"]) == 3
+    items = posts(fx, BATCH)[0]["items"]
+    assert [i["quantity"] for i in items] == ["5000", "5000", "2000"] and {i["positionSide"] for i in items} == {"LONG"}
 
 
 @pytest.mark.asyncio
-async def test_hedge_partial_close_uses_documented_params():
-    fx, rest, eng = make("HEDGE")
-    fx.positions = [{"positionId": "p1", "symbol": "BTCUSDT", "qty": "0.1", "side": "LONG", "positionMode": "HEDGE"}]
+async def test_hedge_partial_close_uses_v2_side_and_position_side():
+    fx, rest, eng = make()
+    fx.positions = [position("LONG", "0.1")]
     r = await eng.close_position(symbol="BTCUSDT", percent=50)
-    o = posts(fx, "/place_order")[0]
-    assert o == {**o, "side": "BUY", "tradeSide": "CLOSE", "positionId": "p1", "qty": "0.05"}
+    assert r["ok"], r
+    o = posts(fx, ORDER)[0]
+    assert o["side"] == "SELL" and o["positionSide"] == "LONG" and o["quantity"] == "500" and o["type"] == "MARKET"
+    assert "stopLoss" not in o and "takeProfit" not in o
 
 
 @pytest.mark.asyncio
 async def test_full_close_uses_flash_close():
     fx, rest, eng = make()
-    fx.positions = [{"positionId": "p9", "symbol": "BTCUSDT", "qty": "0.1", "side": "SHORT", "positionMode": "HEDGE"}]
+    fx.positions = [position("SHORT", "0.1")]
     r = await eng.close_position(symbol="BTCUSDT")
-    assert r["method"] == "flash_close_position" and posts(fx, "/flash_close_position")[0] == {"positionId": "p9"}
+    assert r["method"] == "flash_close_position" and posts(fx, FLASH)[0] == {"symbol": "BTC-SWAP-USDT", "side": "SHORT"}
 
 
 @pytest.mark.asyncio
 async def test_position_tpsl_vs_partial_tpsl():
     fx, rest, eng = make()
-    fx.positions = [{"positionId": "p1", "symbol": "BTCUSDT", "qty": "0.1", "side": "LONG", "positionMode": "HEDGE", "liqPrice": "40000"}]
+    fx.positions = [position("LONG", "0.1", flp="40000")]
     r = await eng.set_tpsl(symbol="BTCUSDT", take_profit=65000, stop_loss=58000)
     assert r["method"] == "place_position_tpsl_order"
+    full = posts(fx, TRADING_STOP)[0]
+    assert full["takeProfit"] == "65000" and full["stopLoss"] == "58000" and "tpSize" not in full
     r = await eng.set_tpsl(symbol="BTCUSDT", take_profit=65000, percent=50)
     assert r["method"] == "place_tpsl_order"
-    b = posts(fx, "/tpsl/place_order")[0]
-    assert b["tpQty"] == "0.05" and b["tpOrderType"] == "MARKET"
+    b = posts(fx, TRADING_STOP)[1]
+    assert b["tpSize"] == "500" and b["side"] == "LONG"
     bad = await eng.set_tpsl(symbol="BTCUSDT", stop_loss=39000)
     assert not bad["ok"] and "liquidation" in bad["problems"][0]
+
+
+@pytest.mark.asyncio
+async def test_existing_full_position_sl_is_amended_on_v2():
+    fx, rest, eng = make()
+    fx.positions = [position("LONG", "0.1", flp="40000")]
+    fx.tpsl = [{"orderId": "11", "symbol": "BTC-SWAP-USDT", "price": "0", "origQty": "0", "type": "STOP_PROFIT_LOSS_MARKET",
+                "side": "SELL", "positionSide": "LONG", "status": "ORDER_NEW", "stopPrice": "55000", "triggerBy": "CONTRACT_PRICE",
+                "stopOrderType": "STOP_LOSS", "stopType": "FIXED_STOP"}]
+    r = await eng.set_tpsl(symbol="BTCUSDT", stop_loss=58000)
+    assert r["ok"] and r["method"] == "modify_position_tpsl_order"
+    upd = posts(fx, "/api/v2/futures/algo-order/update")[0]
+    assert upd["orderId"] == "11" and upd["type"] == "STOP_PROFIT_LOSS" and upd["stopPrice"] == "58000"
+    assert "quantity" not in upd and not posts(fx, TRADING_STOP)
 
 
 @pytest.mark.asyncio
@@ -116,20 +141,20 @@ class ScriptedLLM:
 
 @pytest.mark.asyncio
 async def test_agent_confirmation_flow_end_to_end():
-    fx = FakeExchange("HEDGE")
-    st = Settings(dry_run=False, db_path=":memory:", confirm_trades="always", llm_api_key="", bitunix_api_key="K", bitunix_secret_key="S")
+    fx = FakeExchange()
+    st = Settings(dry_run=False, db_path=":memory:", confirm_trades="always", llm_api_key="", toobit_api_key="K", toobit_api_secret="S")
     agent = Agent(st)
     agent.rest._http = httpx.AsyncClient(transport=httpx.MockTransport(fx))
     def last_cid(messages):
         return {"confirmation_id": json.loads(messages[-1]["content"])["confirmation_id"]}
     agent.llm = ScriptedLLM([("open_position", {"symbol": "BTCUSDT", "side": "LONG", "qty": 0.01}), "Confirm long 0.01 BTC?"])
     r1 = await agent.chat("t", "long 0.01 btc")
-    assert "Confirm" in r1 and not posts(fx, "/place_order")
+    assert "Confirm" in r1 and not posts(fx, ORDER)
     pend = agent.db.pending_confirmations("t")
     assert len(pend) == 1
     agent.llm = ScriptedLLM([("confirm_action", {"confirmation_id": pend[0]["id"]}), "Done, order accepted."])
     r2 = await agent.chat("t", "yes")
-    assert posts(fx, "/place_order")[0]["qty"] == "0.01" and "accepted" in r2
+    assert posts(fx, ORDER)[0]["quantity"] == "100" and "accepted" in r2
     assert agent.db.journal_rows()[0]["ok"] == 1
     await agent.stop()
 
@@ -139,34 +164,12 @@ async def test_agent_tool_error_is_fed_back_not_raised():
     st = Settings(dry_run=False, db_path=":memory:", llm_api_key="")
     agent = Agent(st)
     agent.rest._http = httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda r: httpx.Response(200, json={"code": 20001, "msg": "Market not exists"})))
+        lambda r: httpx.Response(400, json={"code": -1121, "msg": "Invalid symbol."})))
     seen = {}
     def grab(messages):
         seen["err"] = json.loads(messages[-1]["content"])
-        return {"name": "20001"}
+        return {"name": "-1121"}
     agent.llm = ScriptedLLM([("api_get_funding_rate", {"symbol": "NOPEUSDT"}), ("api_docs", grab), "Symbol not listed; try get_trading_pairs."])
     await agent.chat("t2", "funding for NOPE")
-    assert seen["err"]["code"] == 20001 and seen["err"]["hint"]
+    assert seen["err"]["code"] == -1121 and seen["err"]["hint"]
     await agent.stop()
-
-
-def test_ws_dispatch_official_samples():
-    import asyncio
-    ws = BitunixWS()
-    async def run():
-        class C:
-            private = False
-            logged_in = asyncio.Event()
-        await ws._dispatch(json.dumps({"ch": "tickers", "ts": 1, "data": [{"s": "BTCUSDT", "la": "68650.9", "o": "69141.6", "h": "70319.9", "l": "68241.9",
-                                                                       "b": "1", "q": "2", "r": "-0.7", "bd": "68650.9", "ak": "68651", "bv": "1", "av": "2"}]}), C)
-        await ws._dispatch(json.dumps({"ch": "price", "symbol": "BTCUSDT", "ts": 1, "data": {"ip": "1", "mp": "10000", "fr": "0.01", "ft": "x", "nft": "y"}}), C)
-        await ws._dispatch(json.dumps({"ch": "depth_books", "symbol": "BTCUSDT", "ts": 1, "data": {"b": [["100", "1"], ["99", "2"]], "a": [["101", "1"]]}}), C)
-        await ws._dispatch(json.dumps({"ch": "depth_books", "symbol": "BTCUSDT", "ts": 2, "data": {"b": [["100", "0"]], "a": []}}), C)
-        C.private = True
-        await ws._dispatch(json.dumps({"ch": "tpsl", "ts": 1, "data": {"event": "CREATE", "status": "NEW", "orderId": "t", "positionId": "p"}}), C)
-        await ws._dispatch(json.dumps({"ch": "position", "ts": 1, "data": {"event": "OPEN", "positionId": "p", "qty": "1"}}), C)
-    asyncio.run(run())
-    assert ws.best_bid_ask("BTCUSDT") == ("68650.9", "68651")
-    assert ws.prices["BTCUSDT"]["mp"] == "10000"
-    assert ws.book_snapshot("BTCUSDT")["bids"] == [("99", "2")]
-    assert ws.tpsl["t"]["meaning"] == "TP/SL order became effective" and "p" in ws.positions

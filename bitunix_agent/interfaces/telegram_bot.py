@@ -10,11 +10,11 @@ from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-log = logging.getLogger("bitunix.telegram")
+log = logging.getLogger("jrock.telegram")
 
 HELP = ("Talk to me in plain language, e.g.\n"
         "• long BTC 100 USDT margin 10x, SL 2%, TP 4%\n"
-        "• analyze ETH on 4h\n• close half my SOL\n• alert me if BTC hits 70000\n"
+        "• analyze ETH on 5m\n• close half my SOL\n• alert me if BTC hits 70000\n"
         "• every hour, scan funding and tell me extremes\n\n"
         "/status  account overview\n/positions  open positions\n/dryrun on|off\n/kill  pause new trades\n/reset  new conversation")
 

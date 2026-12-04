@@ -19,42 +19,24 @@ def test_slack_helpers():
     assert to_slack_markdown("**Bold** text\n## Head") == "*Bold* text\n*Head*"
 
 
-@pytest.mark.asyncio
-async def test_rest_falls_back_to_direct_when_proxy_answers_404(monkeypatch):
-    import httpx
-    from bitunix_agent.exchange.rest import BitunixREST
-    calls = []
-
-    def handler(req):
-        calls.append(req)
-        if len(calls) == 1:
-            return httpx.Response(404, text="Not Found")  # the proxy (e.g. J-Rock's own port) answered
-        return httpx.Response(200, json={"code": 0, "data": [{"symbol": "BTCUSDT", "lastPrice": "1"}]})
-
-    c = BitunixREST(transport=httpx.MockTransport(handler))
-    c._proxied = True  # pretend a proxy (BITUNIX_PROXY/HTTPS_PROXY) is configured
-    data = await c.call("get_tickers", {"symbols": "BTCUSDT"})
-    assert c._direct and len(calls) == 2 and data
-    await c.close()
-
-
-def test_bitunix_proxy_on_own_port_is_ignored(monkeypatch):
-    from bitunix_agent.config import _bitunix_proxy
-    monkeypatch.setenv("BITUNIX_PROXY", "http://127.0.0.1:8080")
+def test_toobit_proxy_on_own_port_is_ignored(monkeypatch):
+    from bitunix_agent.config import _proxy_setting
+    monkeypatch.setenv("TOOBIT_PROXY", "http://127.0.0.1:8080")
     monkeypatch.delenv("API_PORT", raising=False)
-    assert _bitunix_proxy() is None
-    monkeypatch.setenv("BITUNIX_PROXY", "127.0.0.1:10809")
-    assert _bitunix_proxy() == "http://127.0.0.1:10809"
+    assert _proxy_setting() is None
+    monkeypatch.setenv("TOOBIT_PROXY", "127.0.0.1:10809")
+    assert _proxy_setting() == "http://127.0.0.1:10809"
+    monkeypatch.setenv("TOOBIT_PROXY", "direct")
+    assert _proxy_setting() == "direct"
 
 
 @pytest.mark.asyncio
 async def test_rest_region_block_message():
     import httpx
-    from bitunix_agent.exchange.rest import BitunixREST
-    from bitunix_agent.exchange.errors import BitunixAPIError
-    c = BitunixREST(transport=httpx.MockTransport(lambda r: httpx.Response(403, text="<html>blocked</html>")))
-    c._proxied = False
-    with pytest.raises(BitunixAPIError) as ei:
+    from bitunix_agent.exchange.toobit import ToobitREST
+    from bitunix_agent.exchange.errors import ExchangeAPIError
+    c = ToobitREST(transport=httpx.MockTransport(lambda r: httpx.Response(403, text="<html>blocked</html>")))
+    with pytest.raises(ExchangeAPIError) as ei:
         await c.call("get_tickers", {"symbols": "BTCUSDT"})
     assert "region" in str(ei.value)
     await c.close()

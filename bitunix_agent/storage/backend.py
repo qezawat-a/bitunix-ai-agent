@@ -16,7 +16,7 @@ import sqlite3
 import threading
 from urllib.parse import parse_qs, unquote, urlparse
 
-log = logging.getLogger("bitunix.db")
+log = logging.getLogger("jrock.db")
 
 # Primary key of every table that uses INSERT OR REPLACE (the key is always the first value inserted).
 REPLACE_KEYS = {"chats": "chat_id", "trailing": "position_id", "notes": "key", "kv_settings": "name", "kv_files": "path"}

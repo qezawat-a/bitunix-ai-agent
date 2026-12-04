@@ -1,8 +1,8 @@
 """Tool registry for the agent.
 
 Two layers:
-1. api_<endpoint>: one tool per official REST endpoint (35), JSON schema generated from the official spec
-   (every parameter, type, enum and requirement), so the model can reach anything the API offers.
+1. api_<call>: one tool per Toobit client call (exchange/toobit/tool_spec.py): market data, account, positions, orders,
+   plan orders and TP/SL, each naming the Toobit endpoint(s) (API v2, or v1 where v2 has none) it uses.
 2. Smart tools: sizing, opening/closing in either position mode, TP/SL, trailing stops, ladders, analysis,
    scanners, alerts, schedules, live WebSocket data, risk controls, journal, memory, calculator.
 """
@@ -18,11 +18,12 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
-from ..exchange.errors import BitunixAPIError, BitunixNetworkError, ValidationError
-from ..exchange.spec_generated import SPEC
-from ..exchange.symbols import normalize_symbol
+from .. import tunables as T
+from ..exchange.errors import ExchangeAPIError, ExchangeNetworkError, ValidationError
+from ..exchange.symbols import fmt_decimal, normalize_symbol
+from ..exchange.toobit.rest import KLINE_INTERVALS
+from ..exchange.toobit.tool_spec import TOOL_SPEC, WS_CHANNELS
 from ..engine.trading import pos_direction
-from ..exchange.ws_spec import WS_CHANNELS
 
 JSON_T = {"string": "string", "int": "integer", "bool": "boolean", "list": "array"}
 
@@ -99,7 +100,8 @@ def safe_eval(expr: str) -> float:
 
 
 # ---------------------------------------------------------------------- registry
-def build_tools() -> dict[str, Tool]:
+def build_tools(exchange: str = "toobit") -> dict[str, Tool]:
+    """All agent tools (J-Rock is Toobit-only; `exchange` is accepted for old callers and ignored)."""
     tools: dict[str, Tool] = {}
 
     def add(name, desc, params, mutating=False):
@@ -108,13 +110,13 @@ def build_tools() -> dict[str, Tool]:
             return fn
         return deco
 
-    # ---------------- 1) raw endpoints, generated from the official spec
-    for key, ep in SPEC.items():
+    # ---------------- 1) api_* tools: one per Toobit client call
+    for key, ep in TOOL_SPEC.items():
         props = {p["name"]: _param_schema(p) for p in ep["params"]}
         req = [p["name"] for p in ep["params"] if p["required"]]
-        rules = "; ".join(json.dumps(r) for r in ep["rules"])
-        desc = (f"Official Bitunix futures endpoint {ep['method']} {ep['path']} ({'public' if ep['public'] else 'signed'}). "
-                + (" ".join(ep["notes"]) + " " if ep["notes"] else "") + (f"Rules: {rules}" if rules else ""))
+        desc = (f"Toobit USDT-M futures: {'; '.join(ep['toobit'])} ({'public' if ep['public'] else 'signed'}). "
+                "J-Rock conventions: symbol BTCUSDT, qty in BASE coin, side BUY/SELL + tradeSide OPEN/CLOSE, positionId "
+                "BTCUSDT:LONG. " + (ep["notes"] or ""))
 
         def make(k):
             async def fn(ctx: ToolContext, **args):
@@ -126,7 +128,7 @@ def build_tools() -> dict[str, Tool]:
     trade_props = {
         "symbol": _d("e.g. BTCUSDT (BTC, btc/usdt also accepted)", S),
         "side": _d("LONG or SHORT", {"type": "string", "enum": ["LONG", "SHORT"]}),
-        "order_type": {"type": "string", "enum": ["MARKET", "LIMIT"], "description": "default MARKET"},
+        "order_type": {"type": "string", "enum": ["MARKET", "LIMIT"], "description": "default DEFAULT_ORDER_TYPE setting (MARKET)"},
         "price": _d("limit price (LIMIT only)", N),
         "qty": _d("size in base coin", N),
         "notional_usdt": _d("position value in USDT (qty = notional / price)", N),
@@ -143,7 +145,8 @@ def build_tools() -> dict[str, Tool]:
         "tp_order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
         "sl_order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
         "tp_order_price": N, "sl_order_price": N,
-        "effect": {"type": "string", "enum": ["GTC", "IOC", "FOK", "POST_ONLY"]},
+        "effect": {"type": "string", "enum": ["GTC", "IOC", "FOK", "POST_ONLY"],
+                   "description": "LIMIT time in force; default DEFAULT_TIME_IN_FORCE setting (GTC)"},
         "client_id": S,
         "skip_risk": _d("only when the user explicitly overrides the risk guard rails", B),
     }
@@ -159,10 +162,10 @@ def build_tools() -> dict[str, Tool]:
         if ladder and isinstance(res, dict) and res.get("ok") and not res.get("dry_run"):
             eng = ctx.services.engine
             lad = None
-            for _ in range(10):  # the market fill shows up as a position within a few seconds
-                await asyncio.sleep(1.0)
+            for _ in range(T.pos_int("TP_LADDER_WAIT_TRIES")):  # the market fill shows up as a position within seconds
+                await asyncio.sleep(T.num("TP_LADDER_WAIT_SEC"))
                 lad = await eng.set_tp_ladder(symbol=a["symbol"], side=a.get("side"), prices=ladder,
-                                              tp_stop_type=a.get("tp_stop_type") or "MARK_PRICE")
+                                              tp_stop_type=a.get("tp_stop_type"))  # None = TOOBIT_TPSL_STOP_TYPE
                 if lad.get("ok") or "no open position" not in str(lad.get("problems")):
                     break
             res["tp_ladder"] = lad
@@ -203,9 +206,9 @@ def build_tools() -> dict[str, Tool]:
     async def _ladder(ctx, **a):
         return await ctx.services.engine.set_tp_ladder(**a)
 
-    @add("move_stop_to_breakeven", "Move the stop loss to entry (+ small offset %) for a position.",
+    @add("move_stop_to_breakeven", "Move the stop loss to entry (+ small offset %, default BREAKEVEN_OFFSET_PCT) for a position.",
          _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "offset_pct": N}, ["symbol"]), mutating=True)
-    async def _be(ctx, symbol, side=None, offset_pct=0.05):
+    async def _be(ctx, symbol, side=None, offset_pct=None):
         return await ctx.services.engine.move_stop_to_breakeven(symbol, side, offset_pct)
 
     @add("set_trailing_stop", "Trail the stop loss behind the best mark price by callback_pct, optionally only after activation_price.",
@@ -237,7 +240,6 @@ def build_tools() -> dict[str, Tool]:
         eng = ctx.services.engine
         p = Decimal(str(price)) if price else await eng.mark_price(symbol)
         q, how = await eng.compute_qty(symbol, price=p, **a)
-        from ..exchange.validation import fmt_decimal
         return {"qty": fmt_decimal(q), "price": str(p), "notional_usdt": fmt_decimal(q * p), "how": how,
                 "margin_needed": str(q * p / a["leverage"]) if a.get("leverage") else None}
 
@@ -256,40 +258,47 @@ def build_tools() -> dict[str, Tool]:
     async def _snap(ctx, symbol):
         return await ctx.services.engine.market_snapshot(symbol)
 
-    @add("technical_analysis", "Indicators from closed candles: EMA20/50/200, RSI, MACD, Bollinger, ATR, StochRSI, ADX, VWAP, swings, trend.",
-         _obj({"symbol": S, "interval": {"type": "string", "enum": next(p["enum"] for p in SPEC["get_kline"]["params"] if p["name"] == "interval")},
+    @add("technical_analysis", "Indicators from closed candles: EMAs, RSI, MACD, Bollinger, ATR, StochRSI, ADX, VWAP, swings, trend "
+         "(periods from the TA_* settings). No interval = the DEFAULT_INTERVAL setting.",
+         _obj({"symbol": S, "interval": {"type": "string", "enum": list(KLINE_INTERVALS),
+                                         "description": "candle interval; omit to use the DEFAULT_INTERVAL setting"},
                "limit": I, "kline_type": {"type": "string", "enum": ["LAST_PRICE", "MARK_PRICE"]}}, ["symbol"]))
-    async def _ta(ctx, symbol, interval="1h", limit=200, kline_type="LAST_PRICE"):
+    async def _ta(ctx, symbol, interval=None, limit=None, kline_type=None):
         return await ctx.services.engine.technical_analysis(symbol, interval, limit, kline_type)
 
-    @add("multi_timeframe_analysis", "Technical analysis on 15m, 1h, 4h and 1d at once.", _obj({"symbol": S}, ["symbol"]))
-    async def _mtf(ctx, symbol):
-        return await ctx.services.engine.multi_timeframe(symbol)
+    @add("multi_timeframe_analysis", "Technical analysis on several timeframes at once: the ANALYSIS_INTERVALS setting "
+         "(see get_settings), or the intervals given.",
+         _obj({"symbol": S, "intervals": {"type": "array", "items": {"type": "string", "enum": list(KLINE_INTERVALS)},
+                                          "description": "optional; omit to use the ANALYSIS_INTERVALS setting"}}, ["symbol"]))
+    async def _mtf(ctx, symbol, intervals=None):
+        return await ctx.services.engine.multi_timeframe(symbol, intervals)
 
-    @add("scan_market", "Rank all futures by 24h change, loss, volume or volatility.",
+    @add("scan_market", "Rank all futures by 24h change, loss, volume or volatility (defaults: SCAN_SORT_BY, SCAN_TOP, SCAN_MIN_QUOTE_VOL).",
          _obj({"sort_by": {"type": "string", "enum": ["change", "loss", "volume", "volatility", "abs_change"]}, "top": I, "min_quote_vol": N}))
-    async def _scan(ctx, sort_by="change", top=15, min_quote_vol=1_000_000):
+    async def _scan(ctx, sort_by=None, top=None, min_quote_vol=None):
         return await ctx.services.engine.scan_market(top, sort_by, min_quote_vol)
 
-    @add("funding_scan", "Most positive and most negative funding rates across all symbols.", _obj({"top": I}))
-    async def _fscan(ctx, top=15):
+    @add("funding_scan", "Most positive and most negative funding rates across all symbols (default top FUNDING_SCAN_TOP).", _obj({"top": I}))
+    async def _fscan(ctx, top=None):
         return await ctx.services.engine.funding_scan(top)
 
     @add("performance_report", "Win rate, total realized PnL, fees and funding from closed positions.",
          _obj({"symbol": S, "days": N}))
-    async def _perf(ctx, symbol=None, days=30):
+    async def _perf(ctx, symbol=None, days=None):
+        days = T.num("PERF_DAYS") if days is None else days
+        page, cap = T.pos_int("PERF_PAGE_SIZE"), T.pos_int("PERF_MAX_ROWS")
         start = int((time.time() - float(days) * 86400) * 1000)
         rows, skip = [], 0
         while True:
-            kw = {"startTime": start, "limit": 100, "skip": skip}
+            kw = {"startTime": start, "limit": page, "skip": skip}
             if symbol:
                 kw["symbol"] = normalize_symbol(symbol)
             page = await ctx.services.rest.get_history_positions(**kw)
             lst = (page or {}).get("positionList", [])
             rows += lst
-            if len(lst) < 100 or len(rows) >= 1000:
+            if len(lst) < page or len(rows) >= cap:
                 break
-            skip += 100
+            skip += page
         pnl = [Decimal(r.get("realizedPNL") or 0) - Decimal(r.get("fee") or 0) + Decimal(r.get("funding") or 0) for r in rows]
         wins = [p for p in pnl if p > 0]
         return {"positions": len(rows), "wins": len(wins), "win_rate_pct": round(len(wins) / len(rows) * 100, 2) if rows else None,
@@ -301,12 +310,12 @@ def build_tools() -> dict[str, Tool]:
 
     # ---------------- live websocket data
     @add("live_subscribe", "Subscribe to a live WebSocket channel: ticker, tickers, price, trade, depth_books, depth_book1/5/15, "
-         "or kline (give interval + price_type market|mark).",
+         "or kline (give interval, default LIVE_KLINE_INTERVAL, + price_type market|mark).",
          _obj({"symbol": S, "channel": S, "interval": S, "price_type": {"type": "string", "enum": ["market", "mark"]}}, ["symbol", "channel"]))
     async def _wsub(ctx, symbol, channel, interval=None, price_type="market"):
         ws = ctx.services.ws
         if channel == "kline":
-            await ws.subscribe_kline(normalize_symbol(symbol), interval or "1m", price_type)
+            await ws.subscribe_kline(normalize_symbol(symbol), interval or T.interval("LIVE_KLINE_INTERVAL"), price_type)
         else:
             await ws.subscribe(normalize_symbol(symbol), channel)
         return {"ok": True, "subscriptions": ws.public_subscriptions()}
@@ -317,7 +326,8 @@ def build_tools() -> dict[str, Tool]:
         ws, s = ctx.services.ws, normalize_symbol(symbol)
         bid, ask = ws.best_bid_ask(s)
         return {"ticker": ws.tickers.get(s), "price": ws.prices.get(s), "best_bid": bid, "best_ask": ask,
-                "book": ws.book_snapshot(s, 10), "last_trades": list(ws.trades.get(s, []))[-10:],
+                "book": ws.book_snapshot(s, T.pos_int("LIVE_BOOK_DEPTH")),
+                "last_trades": list(ws.trades.get(s, []))[-T.pos_int("LIVE_TRADES_SHOWN"):],
                 "live_candles": {ch: v for (sym, ch), v in ws.klines.items() if sym == s}, "status": ws.status()}
 
     @add("live_account_state", "Positions, orders, TP/SL and balance as pushed by the private WebSocket.", _obj({}))
@@ -342,12 +352,12 @@ def build_tools() -> dict[str, Tool]:
         ctx.services.db.delete_alert(alert_id)
         return {"ok": True}
 
-    @add("schedule_task", "Run an instruction on a repeating schedule, as fast as every 0.25 minutes (15 s). "
+    @add("schedule_task", "Run an instruction on a repeating schedule, as fast as every TASK_MIN_INTERVAL_SEC seconds (default 15). "
          "Quiet by default: the user is messaged only when something happens (signal, order, fill, TP/SL, new error, big move). "
          "Set report_every_run=true only if the user wants a message on every run.",
          _obj({"every_minutes": N, "instruction": S, "start_in_minutes": N, "report_every_run": B}, ["every_minutes", "instruction"]))
     async def _sched(ctx, every_minutes, instruction, start_in_minutes=None, report_every_run=False):
-        every = max(15, int(float(every_minutes) * 60))
+        every = max(int(T.num("TASK_MIN_INTERVAL_SEC")), int(float(every_minutes) * 60))
         first = time.time() + float(start_in_minutes) * 60 if start_in_minutes is not None else None
         prompt = ("!ALWAYS " if report_every_run else "") + instruction
         tid = ctx.services.db.add_task(ctx.chat_id, every, prompt, first)
@@ -360,7 +370,7 @@ def build_tools() -> dict[str, Tool]:
         t = next((x for x in db.tasks(ctx.chat_id) if x["id"] == task_id), None)
         if not t:
             return {"ok": False, "error": f"no task {task_id}", "tasks": db.tasks(ctx.chat_id)}
-        every = max(15, int(float(every_minutes) * 60)) if every_minutes is not None else t["every_sec"]
+        every = max(int(T.num("TASK_MIN_INTERVAL_SEC")), int(float(every_minutes) * 60)) if every_minutes is not None else t["every_sec"]
         prompt = t["prompt"]
         if report_every_run is not None:
             prompt = ("!ALWAYS " if report_every_run else "") + prompt.removeprefix("!ALWAYS ")
@@ -418,7 +428,7 @@ def build_tools() -> dict[str, Tool]:
     async def _confirm(ctx, confirmation_id):
         row = ctx.services.db.take_confirmation(confirmation_id, ctx.chat_id)
         if not row:
-            return {"ok": False, "problems": ["confirmation id not found, already used or older than 10 minutes"],
+            return {"ok": False, "problems": [f"confirmation id not found, already used or older than {T.num('CONFIRM_TTL_SEC'):g} s (CONFIRM_TTL_SEC)"],
                     "pending": ctx.services.db.pending_confirmations(ctx.chat_id)}
         return await ctx.services.executor.execute(row["tool"], row["args"], ctx, confirmed=True)
 
@@ -427,28 +437,34 @@ def build_tools() -> dict[str, Tool]:
         return ctx.services.db.pending_confirmations(ctx.chat_id)
 
     # ---------------- knowledge & utilities
-    @add("api_docs", "Read the official spec of a Bitunix endpoint or WebSocket channel (params, enums, rules, notes, response fields, doc URL). "
+    @add("api_docs", "Read the spec of a J-Rock api_* tool (parameters, enums, the Toobit endpoint(s) it calls and their docs), "
+         "a WebSocket channel, or a Toobit error code (e.g. -1121). Toobit docs: https://api-docs.toobit.com. "
          "Call with no name to list everything.", _obj({"name": S}))
     async def _docs(ctx, name=None):
         if not name:
-            return {"rest_endpoints": {k: f"{v['method']} {v['path']}" for k, v in SPEC.items()}, "ws_channels": list(WS_CHANNELS)}
-        name = name.replace("api_", "")
-        if name in SPEC:
-            return SPEC[name]
+            return {"rest_calls": {k: "; ".join(v["toobit"]) for k, v in TOOL_SPEC.items()}, "ws_channels": list(WS_CHANNELS)}
+        name = str(name).replace("api_", "")
+        if name in TOOL_SPEC:
+            return TOOL_SPEC[name]
         if name in WS_CHANNELS:
             return WS_CHANNELS[name]
         from ..exchange.errors import ERROR_CODES, FIX_HINTS
-        if name.isdigit():
+        if name.lstrip("-").isdigit():
             c = int(name)
             return {"code": c, "official": ERROR_CODES.get(c), "hint": FIX_HINTS.get(c)}
-        return {"error": f"unknown {name}", "available": list(SPEC) + list(WS_CHANNELS)}
+        return {"error": f"unknown {name}", "available": list(TOOL_SPEC) + list(WS_CHANNELS)}
 
-    @add("raw_request", "Signed request to any Bitunix futures path (for endpoints added after this build). GET params go in params, POST in params as body.",
-         _obj({"method": {"type": "string", "enum": ["GET", "POST"]}, "path": S, "params": {"type": "object"}, "signed": B}, ["method", "path"]), mutating=True)
-    async def _raw(ctx, method, path, params=None, signed=True):
-        if method == "GET":
-            return await ctx.services.rest.request("GET", path, query=params or {}, signed=signed)
-        return await ctx.services.rest.request("POST", path, body=params or {}, signed=signed)
+    @add("raw_request", "Request to any Toobit path, e.g. GET /api/v1/futures/todayPnl or GET /api/v2/futures/open-orders. "
+         "params go in the query string (signed when signed=true); json_body (JSON text of an object or array) is sent as a compact JSON body, "
+         "as v2 POST /api/v2/futures/batch-orders needs. Toobit native names: BTC-SWAP-USDT, quantity in contracts. "
+         "A v2 answer returns its data.",
+         _obj({"method": {"type": "string", "enum": ["GET", "POST", "PUT", "DELETE"]}, "path": S, "params": {"type": "object"},
+               "json_body": {"type": "string", "description": "JSON text (object or array) sent as the body, for v2 JSON endpoints"}, "signed": B},
+              ["method", "path"]), mutating=True)
+    async def _raw(ctx, method, path, params=None, signed=True, json_body=None):
+        if isinstance(json_body, str):
+            json_body = json.loads(json_body) if json_body.strip() else None
+        return await ctx.services.rest.request(method.upper(), path, query=params or {}, body=json_body, signed=signed)
 
     @add("calculator", "Evaluate arithmetic (+ - * / ** %, sqrt, log, exp, min, max, round, abs).", _obj({"expression": S}, ["expression"]))
     async def _calc(ctx, expression):
@@ -465,10 +481,11 @@ def build_tools() -> dict[str, Tool]:
         return {"ok": True}
 
     @add("trade_journal", "Recent actions this agent took on the exchange (requests, responses, success).", _obj({"limit": I}))
-    async def _journal(ctx, limit=20):
+    async def _journal(ctx, limit=None):
+        limit = int(limit or T.pos_int("JOURNAL_LIMIT"))
         return ctx.services.db.journal_rows(limit)
 
-    @add("server_time", "Current UTC and local time, and the client clock offset vs the Bitunix server.", _obj({}))
+    @add("server_time", "Current UTC and local time, and the client clock offset vs the Toobit server.", _obj({}))
     async def _time(ctx):
         return {"utc_ms": int(time.time() * 1000), "utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
                 "clock_offset_ms": ctx.services.rest.clock_offset_ms}
@@ -510,7 +527,7 @@ class ToolExecutor:
             if tool.mutating:
                 self.s.db.journal(ctx.chat_id, name, args, res, not (isinstance(res, dict) and res.get("ok") is False))
             return res
-        except (BitunixAPIError, ValidationError, BitunixNetworkError) as e:
+        except (ExchangeAPIError, ValidationError, ExchangeNetworkError) as e:
             if tool.mutating:
                 self.s.db.journal(ctx.chat_id, name, args, e.to_dict(), False)
             return {**e.to_dict(), "next_step": "Use the hint to correct the call and try again, or choose another tool. Do not give up."}

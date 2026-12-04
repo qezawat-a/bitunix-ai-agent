@@ -1,5 +1,5 @@
 [project]
 name = "bitunix-ai-agent"
-version = "1.0.0"
-description = "AI trading agent for Bitunix futures: every official endpoint, WebSocket channel and parameter, with Telegram, Slack and an HTTP API for Android."
+version = "2.0.0"
+description = "J-Rock: AI trading agent for Toobit USDT-M futures (API v2 orders, plan orders and TP/SL), with Telegram, Slack, an HTTP API, an MCP server and a CLI."
 requires-python = ">=3.10"

@@ -19,7 +19,7 @@ from typing import Any
 
 import httpx
 
-log = logging.getLogger("bitunix.mcp")
+log = logging.getLogger("jrock.mcp")
 PROTOCOL = "2025-06-18"
 CLIENT_INFO = {"name": "j-rock", "version": "1.0"}
 

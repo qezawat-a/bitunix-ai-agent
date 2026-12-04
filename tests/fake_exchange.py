@@ -1,71 +1,103 @@
-"""In-memory fake of the Bitunix futures API (shapes taken from the official response examples + live API)."""
+"""In-memory fake of the Toobit USDT-M futures API (v1 market data / account / positions / trading-stop, v2 orders and
+algo orders), shapes taken from the official docs examples and the live public API."""
 import json
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 
-PAIR = {"symbol": "BTCUSDT", "base": "BTC", "quote": "USDT", "minTradeVolume": "0.0001", "minBuyPriceOffset": "-0.8",
-        "maxSellPriceOffset": "2", "maxLimitOrderVolume": "1200", "maxMarketOrderVolume": "0.5", "basePrecision": 4,
-        "quotePrecision": 1, "maxLeverage": 200, "minLeverage": 1, "defaultLeverage": 10, "defaultMarginMode": "2",
-        "priceProtectScope": "0.01", "symbolStatus": "OPEN", "isApiSupported": True, "maxFundingRate": "0.3", "minFundingRate": "-0.3"}
+SYMBOL = "BTC-SWAP-USDT"
+# 1 contract = 0.0001 BTC, so base-coin rules match the old fixtures: basePrecision 4, quotePrecision 1, max qty 0.5 BTC
+CONTRACT = {"symbol": SYMBOL, "status": "TRADING", "inverse": False, "contractMultiplier": "0.0001", "minTradePrecision": "1",
+            "underlying": "BTC", "marginToken": "USDT", "indexToken": "BTCUSDT", "quoteAssetPrecision": "0.1",
+            "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+                        {"filterType": "LOT_SIZE", "minQty": "0.0001", "maxQty": "0.5", "stepSize": "0.0001"},
+                        {"filterType": "LIMIT_TRADING", "buyPriceUpRate": "0.01", "sellPriceDownRate": "0.01"}],
+            "riskLimits": [{"maxLeverage": "200.0"}]}
+SIGNED_KEYS = {"timestamp", "recvWindow", "signature"}
+
+
+def position(side="LONG", btc="0.1", avg="60000", **kw):
+    """A Toobit position row (size in contracts: 1 contract = 0.0001 BTC)."""
+    n = str(int(round(float(btc) / 0.0001)))
+    return {"symbol": SYMBOL, "side": side, "avgPrice": avg, "position": n, "available": n, "leverage": "10", "margin": "60",
+            "unrealizedPnL": "0", "marginType": "CROSS", "markPrice": avg, **kw}
 
 
 class FakeExchange:
-    def __init__(self, position_mode="HEDGE", mark="60000"):
-        self.mode = position_mode
+    def __init__(self, mark="60000"):
         self.mark = mark
         self.leverage = 10
-        self.margin_mode = "CROSS"
-        self.positions = []
-        self.posted = []   # (path, body)
-        self.tpsl = []
-        self.reject_first_close = None
+        self.margin_type = "CROSS"
+        self.positions = []     # Toobit position rows (see position())
+        self.tpsl = []          # v2 algo TP/SL rows
+        self.posted = []        # (path, params) for every POST/DELETE: query (minus signing fields) + JSON body
+        self.calls = []
 
-    def ok(self, data):
-        return httpx.Response(200, json={"code": 0, "data": data, "msg": "Success"})
+    @staticmethod
+    def v2(data):
+        return httpx.Response(200, json={"code": 200, "msg": "success", "data": data})
+
+    @staticmethod
+    def v1(data):
+        return httpx.Response(200, json=data)
 
     def __call__(self, req: httpx.Request):
         p = req.url.path
-        body = json.loads(req.content) if req.content else {}
-        if req.method == "POST":
-            self.posted.append((p, body))
-        if p.endswith("/market/trading_pairs"):
-            return self.ok([PAIR])
-        if p.endswith("/market/funding_rate"):
-            return self.ok({"symbol": "BTCUSDT", "markPrice": self.mark, "lastPrice": self.mark, "indexPrice": self.mark,
-                            "fundingRate": "0.01", "fundingInterval": 8, "nextFundingTime": "1"})
-        if p.endswith("/market/tickers"):
-            return self.ok([{"symbol": "BTCUSDT", "markPrice": self.mark, "lastPrice": self.mark, "open": "59000", "last": self.mark,
-                             "quoteVol": "1", "baseVol": "1", "high": "61000", "low": "58000"}])
-        if p.endswith("/market/depth"):
-            return self.ok({"asks": [["60000.1", "1"]], "bids": [["60000", "2"]]})
-        if p.endswith("/position/get_position_tiers"):
-            return self.ok([{"symbol": "BTCUSDT", "level": 1, "startValue": "0", "endValue": "100000", "leverage": 200, "maintenanceMarginRate": "0.003"}])
-        if p == "/api/v1/futures/account":
-            return self.ok([{"marginCoin": "USDT", "available": "1000", "frozen": "0", "margin": "0", "transfer": "1000",
-                             "positionMode": self.mode, "crossUnrealizedPNL": "0", "isolationUnrealizedPNL": "0", "bonus": "0"}])
-        if p.endswith("/account/get_leverage_margin_mode"):
-            return self.ok({"symbol": "BTCUSDT", "marginCoin": "USDT", "leverage": self.leverage, "marginMode": self.margin_mode})
-        if p.endswith("/account/change_leverage"):
-            self.leverage = body["leverage"]
-            return self.ok([body])
-        if p.endswith("/account/change_margin_mode"):
-            self.margin_mode = body["marginMode"]
-            return self.ok(body)
-        if p.endswith("/position/get_pending_positions"):
-            return self.ok(self.positions)
-        if p.endswith("/trade/place_order"):
-            if self.reject_first_close and body.get("tradeSide") == "CLOSE" or (self.reject_first_close and body.get("reduceOnly")):
-                self.reject_first_close = None
-                return httpx.Response(200, json={"code": 10002, "msg": "Parameter Error"})
-            return self.ok({"orderId": "o1", "clientId": body.get("clientId")})
-        if p.endswith("/trade/batch_order"):
-            return self.ok({"successList": [{"id": str(i), "clientId": o.get("clientId")} for i, o in enumerate(body["orderList"])], "failureList": []})
-        if p.endswith("/trade/flash_close_position"):
-            return self.ok({"positionId": body["positionId"]})
-        if p.endswith("/tpsl/get_pending_orders"):
-            return self.ok(self.tpsl)
-        if p.endswith("/tpsl/position/place_order") or p.endswith("/tpsl/position/modify_order") or p.endswith("/tpsl/place_order"):
-            return self.ok({"orderId": "t1"})
-        if p.endswith("/trade/get_pending_orders"):
-            return self.ok({"orderList": [], "total": 0})
-        return self.ok({})
+        q = {k: v for k, v in parse_qsl(urlsplit(str(req.url)).query, keep_blank_values=True) if k not in SIGNED_KEYS}
+        body = json.loads(req.content) if req.content else None
+        params = {**q, **(body if isinstance(body, dict) else {})}
+        if isinstance(body, list):
+            params["items"] = body
+        self.calls.append((req.method, p, params))
+        if req.method in ("POST", "DELETE"):
+            self.posted.append((p, params))
+        m = self.mark
+        if p == "/api/v1/time":
+            return self.v1({"serverTime": 1_700_000_000_000})
+        if p == "/api/v1/exchangeInfo":
+            return self.v1({"contracts": [CONTRACT]})
+        if p == "/quote/v1/contract/ticker/24hr":
+            return self.v1([{"s": SYMBOL, "c": m, "o": "59000", "h": "61000", "l": "58000", "v": "10000", "qv": "1",
+                             "b": m, "a": m, "t": 1}])
+        if p == "/quote/v1/depth":
+            return self.v1({"b": [["60000", "20000"]], "a": [["60000.1", "10000"]], "t": 1})
+        if p == "/api/v1/futures/fundingRate":
+            return self.v1([{"symbol": SYMBOL, "rate": "0.0001", "period": "8H", "nextFundingTime": "1"}])
+        if p == "/quote/v1/markPrice":
+            return self.v1({"symbolId": SYMBOL, "price": m})
+        if p == "/quote/v1/index":
+            return self.v1({"index": {"BTCUSDT": m}})
+        if p == "/api/v1/futures/riskLimits":
+            return self.v1([{"level": 1, "value": "100000", "maintainMargin": "0.003", "initialMargin": "0.005", "maxLeverage": 200}])
+        if p == "/api/v1/futures/balance":
+            return self.v1([{"coin": "USDT", "balance": "1000", "availableBalance": "1000", "positionMargin": "0", "orderMargin": "0",
+                             "crossUnRealizedPnl": "0"}])
+        if p == "/api/v1/futures/accountLeverage":
+            return self.v1([{"symbol": SYMBOL, "leverage": self.leverage, "marginType": self.margin_type}])
+        if p == "/api/v2/futures/leverage":
+            self.leverage = int(params["leverage"])
+            return self.v2({"symbolId": SYMBOL, "leverage": self.leverage})
+        if p == "/api/v1/futures/marginType":
+            self.margin_type = params["marginType"]
+            return self.v1({"code": 200, "symbolId": SYMBOL, "marginType": self.margin_type})
+        if p == "/api/v1/futures/positions":
+            return self.v1(self.positions)
+        if p == "/api/v2/futures/order" and req.method == "POST":
+            return self.v2({"orderId": "o1", "clientOrderId": params.get("newClientOrderId"), "symbol": SYMBOL,
+                            "side": params.get("side"), "positionSide": params.get("positionSide"), "type": params.get("type"),
+                            "origQty": params.get("quantity"), "status": "NEW"})
+        if p == "/api/v2/futures/batch-orders" and req.method == "POST":
+            return self.v2([{"code": 200, "order": {"orderId": str(i), "clientOrderId": o.get("newClientOrderId")}}
+                            for i, o in enumerate(body or [])])
+        if p == "/api/v1/futures/flashClose":
+            return self.v1({"code": 200, "orderId": "f1"})
+        if p == "/api/v2/futures/open-algo-orders":
+            return self.v2(self.tpsl if q.get("stopCategory") == "STOP_PROFIT_LOSS" else [])
+        if p == "/api/v2/futures/open-orders":
+            return self.v2([])
+        if p == "/api/v1/futures/position/trading-stop":
+            return self.v1({k: v for k, v in params.items()})
+        if p == "/api/v2/futures/algo-order/update":
+            return self.v2({"orderId": "t2", "symbol": SYMBOL, "type": "STOP_PROFIT_LOSS_MARKET", "status": "ORDER_NEW",
+                            "stopPrice": params.get("stopPrice")})
+        return httpx.Response(404, json={"code": -1000, "msg": f"fake: no route for {req.method} {p}"})

@@ -3,7 +3,7 @@ from starlette.testclient import TestClient
 
 from bitunix_agent.agent.core import Agent
 from bitunix_agent.config import Settings
-from bitunix_agent.exchange.spec_generated import SPEC
+from bitunix_agent.exchange.toobit.tool_spec import TOOL_SPEC
 from bitunix_agent.interfaces.http_api import build_app
 from tests.fake_exchange import FakeExchange
 
@@ -14,9 +14,9 @@ def _rpc(c, url, method, params=None, rid=1, headers=None):
 
 def test_mcp_server_full_flow(monkeypatch):
     monkeypatch.delenv("MCP_TOKEN", raising=False)
-    fx = FakeExchange("HEDGE")
+    fx = FakeExchange()
     a = Agent(Settings(db_path=":memory:", api_token="tok", dry_run=False, confirm_trades="always",
-                       bitunix_api_key="K", bitunix_secret_key="S", llm_api_key=""))
+                       toobit_api_key="K", toobit_api_secret="S", llm_api_key=""))
     a.rest._http = httpx.AsyncClient(transport=httpx.MockTransport(fx))
     with TestClient(build_app(a)) as c:
         assert _rpc(c, "/mcp/wrong", "ping").status_code == 401
@@ -27,7 +27,7 @@ def test_mcp_server_full_flow(monkeypatch):
         assert c.post("/mcp/tok", json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code == 202
         tools = _rpc(c, "/mcp", "tools/list", headers={"Authorization": "Bearer tok"}).json()["result"]["tools"]
         names = {t["name"] for t in tools}
-        assert {f"api_{k}" for k in SPEC} <= names  # every official REST endpoint
+        assert {f"api_{k}" for k in TOOL_SPEC} <= names  # every Toobit api_* call
         assert {"live_subscribe", "live_snapshot", "live_account_state", "confirm_action", "open_position"} <= names
         assert all(t["inputSchema"]["type"] == "object" for t in tools)
         snap = _rpc(c, "/mcp/tok", "tools/call", {"name": "market_snapshot", "arguments": {"symbol": "BTCUSDT"}}).json()["result"]

@@ -20,7 +20,7 @@ async def check(agent: Agent):
     snap = await agent.engine.market_snapshot("BTCUSDT")
     print("OK  BTCUSDT last", snap["last"], "mark", snap["mark"])
     if not settings.has_keys:
-        print("No BITUNIX_API_KEY/SECRET: private endpoints skipped.")
+        print("No TOOBIT_API_KEY/TOOBIT_API_SECRET: private endpoints skipped.")
         return
     print("Signed request (account) ...", end=" ")
     acct = await agent.engine.account()
