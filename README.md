@@ -237,6 +237,21 @@ Timeframe defaults are short on purpose (1m/5m/15m); no signal default uses 30m 
 | `TOOBIT_WS_TRADE_BUFFER` | `500` | recent trades kept per symbol from the trade stream (*restart*) |
 | `TOOBIT_WS_EVENT_QUEUE` | `10000` | account events buffered for notifications (*restart*) |
 
+### Database transport (DATABASE_URL)
+
+| Setting | Default | Controls |
+|---|---|---|
+| `DB_TRANSPORT` | `auto` | `auto`: TCP 5432 first, and if that fails on a Neon host (`*.neon.tech`), Neon's SQL-over-HTTP API on port 443; `tcp`: pg8000 only; `https`: Neon HTTPS only (*restart*) |
+| `DB_CONNECT_TIMEOUT_SEC` | `5` | seconds `auto` waits for TCP before switching to HTTPS (*restart*) |
+| `DB_TIMEOUT_SEC` | `30` | timeout per query (TCP socket) or per HTTPS request (*restart*) |
+| `DB_HTTP_ENDPOINT` | (empty) | Neon SQL-over-HTTP URL; empty = `https://api.<host without its first label>/sql`, then `https://<host>/sql` (*restart*) |
+
+Set these in `.env` or as environment variables: they are read when the database is opened, before chat settings are
+loaded from it. The log says which transport is in use (`database: postgres <host> over tcp` / `over https`) and
+`/health` shows it in `db.backend`; the URL and password are never logged. Only when every transport fails does J-Rock
+fall back to the local SQLite file (and `/health` shows why). Use `https` on hosts whose outbound port 5432 is blocked
+(Daytona and similar sandboxes, some mobile networks): it needs nothing but HTTPS on port 443.
+
 Existing behaviour settings that were already configurable keep their names: `AUTO_GUARD`, `AUTO_GUARD_BE_ROI` (15),
 `AUTO_GUARD_BE_OFFSET_ROI` (5), `AUTO_GUARD_TRAIL_ROI` (20), `AUTO_GUARD_TRAIL_CALLBACK_ROI` (10), `TRAIL_PRICE_TYPE` (LAST),
 `TRAIL_POLL_SEC` (1), `GUARD_SL_STOP_TYPE` (LAST_PRICE), `CONFIRM_*`, `RISK_*`, `LLM_*`, `TOOBIT_RECV_WINDOW`,

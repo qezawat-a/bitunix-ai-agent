@@ -99,6 +99,11 @@ TUNABLES: dict[str, tuple[str, str, str]] = {
     "TOOBIT_KLINE_DEFAULT_LIMIT": ("100", "int", "candles get_kline returns when no limit is given"),
     "TOOBIT_ORDER_CLIENT_ID_PREFIX": ("ai", "raw", "prefix of generated clientOrderIds for regular orders"),
     "TOOBIT_PLAN_CLIENT_ID_PREFIX": ("ap", "raw", "prefix of generated clientOrderIds for plan orders"),
+    # ---------------------------------------------------------------- database (DATABASE_URL)
+    "DB_TRANSPORT": ("auto", "lower", "how J-Rock reaches DATABASE_URL: auto (TCP 5432, then Neon HTTPS 443 if TCP fails), tcp, or https (Neon SQL-over-HTTP only)"),
+    "DB_CONNECT_TIMEOUT_SEC": ("5", "float", "seconds auto waits for TCP to the database before switching to Neon HTTPS"),
+    "DB_TIMEOUT_SEC": ("30", "float", "timeout per database query (TCP socket) or HTTPS request"),
+    "DB_HTTP_ENDPOINT": ("", "raw", "Neon SQL-over-HTTP URL; empty = https://api.<host without its first label>/sql, then https://<host>/sql"),
     # ---------------------------------------------------------------- Toobit WebSocket
     "TOOBIT_WS_PING_SEC": ("15", "float", "seconds between WebSocket pings"),
     "TOOBIT_WS_RECONNECT_MIN_SEC": ("1", "float", "first reconnect wait after a WebSocket drop"),
@@ -110,12 +115,12 @@ TUNABLES: dict[str, tuple[str, str, str]] = {
 }
 
 # Read only when the REST/WS clients are built: `restart` applies them.
-RESTART = {"TOOBIT_HTTP_TIMEOUT_SEC", "TOOBIT_WEIGHT_LIMIT", "TOOBIT_WEIGHT_PERIOD_SEC", "TOOBIT_ORDER_LIMIT",
+RESTART = {"DB_TRANSPORT", "DB_CONNECT_TIMEOUT_SEC", "DB_TIMEOUT_SEC", "DB_HTTP_ENDPOINT", "TOOBIT_HTTP_TIMEOUT_SEC", "TOOBIT_WEIGHT_LIMIT", "TOOBIT_WEIGHT_PERIOD_SEC", "TOOBIT_ORDER_LIMIT",
            "TOOBIT_ORDER_PERIOD_SEC", "TOOBIT_RATE_HEADROOM", "TOOBIT_WS_TRADE_BUFFER", "TOOBIT_WS_EVENT_QUEUE"}
 
 _CHOICES = {
     "TA_KLINE_TYPE": ("LAST_PRICE", "MARK_PRICE"), "SCAN_SORT_BY": ("change", "loss", "volume", "volatility", "abs_change"),
-    "FUNDING_RATE_UNIT": ("percent", "fraction"), "DEFAULT_ORDER_TYPE": ("MARKET", "LIMIT"),
+    "FUNDING_RATE_UNIT": ("percent", "fraction"), "DB_TRANSPORT": ("auto", "tcp", "https"), "DEFAULT_ORDER_TYPE": ("MARKET", "LIMIT"),
     "DEFAULT_TIME_IN_FORCE": ("GTC", "IOC", "FOK", "POST_ONLY"), "QTY_ROUNDING": ("down", "up", "nearest"),
 }
 _warned: set[tuple[str, str]] = set()
