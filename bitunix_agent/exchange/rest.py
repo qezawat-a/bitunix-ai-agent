@@ -123,7 +123,7 @@ class BitunixREST(GeneratedEndpoints):
         attempt = 0
         while True:
             attempt += 1
-            await self.limiter.acquire(key)
+            await self.limiter.acquire(key, path)
             headers = (rest_headers(self.api_key, self.secret_key, sorted_query_for_sign(query), body_str,
                                     offset_ms=self.clock_offset_ms, language=self.language)
                        if signed else {"language": self.language, "Content-Type": "application/json"})

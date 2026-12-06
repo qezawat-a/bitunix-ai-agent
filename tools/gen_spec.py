@@ -86,6 +86,8 @@ ORDER_TPSL_ENUMS = {
 ORDER_ENUMS = {"side": SIDE, "tradeSide": TRADE_SIDE, "orderType": ORDER_TYPE, "effect": EFFECT, **ORDER_TPSL_ENUMS}
 ORDER_RULES = [
     {"rule": "required_if", "field": "price", "when": {"orderType": "LIMIT"}},
+    # "effect | ... | Required if the orderType is limit" (official place_order / batch_order tables)
+    {"rule": "required_if", "field": "effect", "when": {"orderType": "LIMIT"}},
     {"rule": "required_if", "field": "tpOrderPrice", "when": {"tpOrderType": "LIMIT"}},
     {"rule": "required_if", "field": "slOrderPrice", "when": {"slOrderType": "LIMIT"}},
     {"rule": "hedge_required", "field": "tradeSide"},
@@ -156,8 +158,10 @@ OVERRIDES: dict[str, dict] = {
         "rules": [
             {"rule": "any_of", "fields": ["tpPrice", "slPrice"]},
             {"rule": "any_of", "fields": ["tpQty", "slQty"]},
-            {"rule": "required_if", "field": "tpOrderPrice", "when": {"tpOrderType": "LIMIT"}},
-            {"rule": "required_if", "field": "slOrderPrice", "when": {"slOrderType": "LIMIT"}},
+        ],
+        "notes": [
+            "tpOrderPrice / slOrderPrice are optional here: the official TP/SL table marks them "
+            "'false' and adds no condition, unlike the trade place_order table.",
         ],
     },
     "modify_tpsl_order": {
@@ -165,8 +169,10 @@ OVERRIDES: dict[str, dict] = {
         "rules": [
             {"rule": "any_of", "fields": ["tpPrice", "slPrice"]},
             {"rule": "any_of", "fields": ["tpQty", "slQty"]},
-            {"rule": "required_if", "field": "tpOrderPrice", "when": {"tpOrderType": "LIMIT"}},
-            {"rule": "required_if", "field": "slOrderPrice", "when": {"slOrderType": "LIMIT"}},
+        ],
+        "notes": [
+            "tpOrderPrice / slOrderPrice are optional here: the official TP/SL table marks them "
+            "'false' and adds no condition, unlike the trade modify_order table.",
         ],
     },
     "place_position_tpsl_order": {
