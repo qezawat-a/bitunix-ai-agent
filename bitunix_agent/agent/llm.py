@@ -54,7 +54,13 @@ class LLM:
             raise ValueError("LLM_BASE_URL is required for provider 'custom' (any OpenAI-compatible URL)")
         self.api_key = api_key
         self.base_url = base_url
-        self.timeout = 120.0
+        # LLM_TIMEOUT: seconds to wait for the model's answer (default 300). The full request carries ~100 tool
+        # schemas + history, so slow/free models often need far longer than the tiny auto-model probe.
+        try:
+            read_t = max(10.0, float(os.getenv("LLM_TIMEOUT", "300")))
+        except ValueError:
+            read_t = 300.0
+        self.timeout = httpx.Timeout(read_t, connect=20.0)
         self.client = _HttpAnthropic(self) if provider == "anthropic" else _HttpOpenAI(self)
 
     # One LLM request at a time across chats and scheduled tasks (LLM_MAX_CONCURRENCY, default 1),
@@ -83,9 +89,19 @@ class LLM:
         elif self.auto:
             retries = min(retries, 1)  # auto mode: one short retry, then switch to another model
         for attempt in range(retries + 1):
-            async with self._semaphore():
-                async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
-                    r = await c.post(url, headers=headers, json=body)
+            try:
+                async with self._semaphore():
+                    async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
+                        r = await c.post(url, headers=headers, json=body)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
+                # a slow or dropped answer used to escape as a bare 'ReadTimeout: ' with no retry and no model switch
+                kind = "timeout" if isinstance(e, httpx.TimeoutException) else "network error"
+                if attempt >= min(retries, 1):
+                    raise RuntimeError(f"LLM {kind} ({type(e).__name__}) after {self.timeout.read:.0f}s "
+                                       f"on model {body.get('model') or '?'}") from e
+                log.warning("LLM %s (%s), retry %d", kind, type(e).__name__, attempt + 1)
+                await asyncio.sleep(2)
+                continue
             if r.status_code < 400:
                 return _parse_body(r.text)
             retryable = r.status_code == 429 or r.status_code >= 500
@@ -178,7 +194,7 @@ class LLM:
                 return await self._openai_once(system, messages, tools)
             except RuntimeError as e:
                 low = str(e).lower()
-                if not any(x in low for x in _MODEL_ERRS) and not any(
+                if "llm timeout" not in low and "network error" not in low and not any(x in low for x in _MODEL_ERRS) and not any(
                         f"http {c}" in low for c in ("401", "402", "403", "404", "429", "500", "502", "503", "504", "530")):
                     raise
                 log.warning("LLM auto model: %s stopped working (%s); picking another", self.model, str(e)[:120])
@@ -311,8 +327,20 @@ class _HttpOpenAI:
         headers = {"Authorization": f"Bearer {llm.api_key}", "Content-Type": "application/json"}
         if llm.provider == "openrouter":
             headers.update({"HTTP-Referer": "https://github.com/bitunix-ai-agent", "X-Title": "Bitunix AI Agent"})
-        kw.setdefault("stream", False)
-        d = await llm._post(url, headers, kw)
+        # LLM_STREAM=1: stream the answer, so a long reply never trips the read timeout (parsed by _parse_body)
+        kw.setdefault("stream", os.getenv("LLM_STREAM", "0").strip().lower() in ("1", "true", "yes", "on"))
+        try:
+            d = await llm._post(url, headers, kw)
+        except RuntimeError as e:
+            # '404 page not found' (plain text) = the URL path is wrong, not the model: usually LLM_BASE_URL
+            # is missing its '/v1'. Try once with '/v1' added and keep it if that works.
+            root = llm.base_url[:-len("/chat/completions")] if llm.base_url.endswith("/chat/completions") else llm.base_url
+            if "LLM HTTP 404" not in str(e) or "{" in str(e)[14:] or root.rstrip("/").endswith("/v1"):
+                raise
+            alt = root.rstrip("/") + "/v1"
+            d = await llm._post(alt + "/chat/completions", headers, kw)
+            log.warning("LLM_BASE_URL had no /v1; using %s", alt)
+            llm.base_url = alt
         for ch in d.get("choices", []):
             ch.setdefault("message", {}).setdefault("tool_calls", None)
             ch["message"].setdefault("content", None)
