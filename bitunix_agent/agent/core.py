@@ -356,6 +356,9 @@ def _llm_error_text(e: Exception) -> str:
         return ("The language model took too long to answer (timeout). Your key and model are fine: the full request "
                 "(all tools + chat history) is much heavier than the quick model test. Fixes: send 'set LLM_TIMEOUT=600', "
                 "or 'set LLM_STREAM=1', or '/reset' to shrink the history, or pick a faster model with LLM_MODEL.")
+    if "LLM HTTP 404" in msg and "{" not in msg[14:]:
+        return ("The language model URL is wrong (HTTP 404 page not found): the server has no chat endpoint there. "
+                "Check LLM_BASE_URL: it should end with /v1, e.g. 'set LLM_BASE_URL=https://your-host/v1'. Key and model are not the problem.")
     if "LLM HTTP 401" in msg or "LLM HTTP 403" in msg:
         return f"The language model rejected the key ({msg[:200]}). Check LLM_API_KEY."
     return f"The language model returned an error ({type(e).__name__}: {msg[:300]}). Check LLM_PROVIDER / LLM_MODEL / LLM_API_KEY."

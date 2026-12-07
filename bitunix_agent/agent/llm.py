@@ -329,7 +329,18 @@ class _HttpOpenAI:
             headers.update({"HTTP-Referer": "https://github.com/bitunix-ai-agent", "X-Title": "Bitunix AI Agent"})
         # LLM_STREAM=1: stream the answer, so a long reply never trips the read timeout (parsed by _parse_body)
         kw.setdefault("stream", os.getenv("LLM_STREAM", "0").strip().lower() in ("1", "true", "yes", "on"))
-        d = await llm._post(url, headers, kw)
+        try:
+            d = await llm._post(url, headers, kw)
+        except RuntimeError as e:
+            # '404 page not found' (plain text) = the URL path is wrong, not the model: usually LLM_BASE_URL
+            # is missing its '/v1'. Try once with '/v1' added and keep it if that works.
+            root = llm.base_url[:-len("/chat/completions")] if llm.base_url.endswith("/chat/completions") else llm.base_url
+            if "LLM HTTP 404" not in str(e) or "{" in str(e)[14:] or root.rstrip("/").endswith("/v1"):
+                raise
+            alt = root.rstrip("/") + "/v1"
+            d = await llm._post(alt + "/chat/completions", headers, kw)
+            log.warning("LLM_BASE_URL had no /v1; using %s", alt)
+            llm.base_url = alt
         for ch in d.get("choices", []):
             ch.setdefault("message", {}).setdefault("tool_calls", None)
             ch["message"].setdefault("content", None)
