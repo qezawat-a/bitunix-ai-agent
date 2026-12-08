@@ -28,6 +28,10 @@ from .signing import ws_login_args
 log = logging.getLogger("bitunix.ws")
 Handler = Callable[[dict], Awaitable[None] | None]
 
+# How long we wait for the gateway's {"op":"login", ...} acknowledgement before giving up
+# and subscribing anyway. The official guide requires the ack before any subscribe.
+LOGIN_ACK_TIMEOUT = 2.0
+
 
 def parse_ws_time(v: Any) -> int | None:
     """WS ctime/mtime are ISO-8601 nanosecond strings; REST uses ms ints. Returns ms."""
@@ -75,7 +79,10 @@ class _Conn:
         self.subs: dict[tuple[str, str], dict] = {}
         self.throttle = _Throttle(WS_MAX_MESSAGES_PER_SEC)
         self.connected = asyncio.Event()
-        self.logged_in = asyncio.Event()
+        self.logged_in = asyncio.Event()      # the private session is live (login ack or a push)
+        self.login_acked = asyncio.Event()    # the {"op":"login", ...} reply itself arrived
+        self.login_ack: dict | None = None    # the raw login reply
+        self.login_ok: bool | None = None     # False only when the gateway rejected the login
         self._task: asyncio.Task | None = None
         self._stop = False
         self.last_msg = 0.0
@@ -109,26 +116,36 @@ class _Conn:
                     backoff = 1
                     log.info("ws %s connected", self.name)
                     pinger = asyncio.create_task(self._pinger())
+                    # The reader has to run while we wait for the login ack: the ack arrives on
+                    # this socket, so a reader that only starts after the login would make the
+                    # ack unobservable (the old code waited the full timeout on every connect).
+                    reader = asyncio.create_task(self._reader(ws))
                     try:
                         if self.private:
-                            await self._login()
+                            if not await self._login(reader):
+                                raise ConnectionError("private websocket login was not accepted")
                         if self.subs:
                             await self._send_subs("subscribe", list(self.subs.values()))
-                        async for raw in ws:
-                            self.last_msg = time.time()
-                            await self.owner._dispatch(raw, self)
+                        await reader
                     finally:
                         pinger.cancel()
+                        reader.cancel()
             except asyncio.CancelledError:
                 break
             except Exception as e:  # reconnect on anything
                 log.warning("ws %s error: %r", self.name, e)
             self.connected.clear()
             self.logged_in.clear()
+            self.login_acked.clear()
             if self._stop:
                 break
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 30)
+
+    async def _reader(self, ws):
+        async for raw in ws:
+            self.last_msg = time.time()
+            await self.owner._dispatch(raw, self)
 
     async def _pinger(self):
         while True:
@@ -138,15 +155,30 @@ class _Conn:
             except Exception:
                 return
 
-    async def _login(self):
+    async def _login(self, reader: asyncio.Task | None = None) -> bool:
+        """Send the official login request and wait for its acknowledgement.
+
+        The official guide: "send login and wait for {"op":"login", ...} before subscribing".
+        Returns False when the gateway rejected the login (the subscribe must not be sent).
+        """
         await self.throttle.wait()
+        self.login_ack = None
+        self.login_ok = None
         args = ws_login_args(self.owner.api_key, self.owner.secret_key)
         await self.ws.send(json.dumps({"op": "login", "args": [args]}, separators=(",", ":")))
-        # official demo subscribes after a short delay; we wait for the login ack or 2 s
         try:
-            await asyncio.wait_for(self.logged_in.wait(), 2)
+            await asyncio.wait_for(self.login_acked.wait(), LOGIN_ACK_TIMEOUT)
         except asyncio.TimeoutError:
-            pass
+            if reader is not None and reader.done():
+                return False  # the socket died while we waited for the ack
+            log.warning("ws %s: no login acknowledgement within %ss; subscribing anyway",
+                        self.name, LOGIN_ACK_TIMEOUT)
+            return True
+        if self.login_ok is False:
+            log.error("ws %s: login rejected: %s", self.name, str(self.login_ack)[:200])
+            return False
+        log.info("ws %s: login acknowledged", self.name)
+        return True
 
     async def _send_subs(self, op: str, args: list[dict]):
         # several args fit in one message; chunk to keep messages small
@@ -251,6 +283,7 @@ class BitunixWS:
                                     "last_msg_age_s": round(time.time() - c.last_msg, 1) if c.last_msg else None} for c in self._public],
             "private": None if not self._private else {"connected": self._private.connected.is_set(),
                                                        "logged_in": self._private.logged_in.is_set(),
+                                                       "login_ok": self._private.login_ok,
                                                        "last_msg_age_s": round(time.time() - self._private.last_msg, 1) if self._private.last_msg else None},
         }
 
@@ -264,13 +297,20 @@ class BitunixWS:
         if op == "ping":
             return
         if op == "login" or (conn.private and msg.get("event") == "login") or (op and "login" in str(op)):
+            conn.login_ack = msg
+            code = msg.get("code")
+            conn.login_ok = code in (None, 0, "0")
             conn.logged_in.set()
+            conn.login_acked.set()
             log.info("ws private login response: %s", str(msg)[:200])
             return
         ch = msg.get("ch")
         if not ch:
             if conn.private and not conn.logged_in.is_set() and msg.get("code") in (0, "0"):
+                conn.login_ack = msg
+                conn.login_ok = True
                 conn.logged_in.set()
+                conn.login_acked.set()
             log.debug("ws non-channel msg: %s", str(msg)[:300])
             return
         if conn.private:

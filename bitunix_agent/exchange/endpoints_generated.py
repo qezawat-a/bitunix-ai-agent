@@ -90,6 +90,7 @@ class GeneratedEndpoints:
             slOrderPrice (string, optional): Stop-loss order price
             tpQty (string, optional): Take-profit order quantity(base coin)At least one of tpQty or slQty is required.
             slQty (string, optional): Stop-loss order quantity(base coin)At least one of tpQty or slQty is required.
+        Note: tpOrderPrice / slOrderPrice are optional here: the official TP/SL table marks them 'false' and adds no condition, unlike the trade modify_order table.
         """
         params = {'orderId': orderId, 'tpPrice': tpPrice, 'tpStopType': tpStopType, 'slPrice': slPrice, 'slStopType': slStopType, 'tpOrderType': tpOrderType, 'tpOrderPrice': tpOrderPrice, 'slOrderType': slOrderType, 'slOrderPrice': slOrderPrice, 'tpQty': tpQty, 'slQty': slQty}
         return await self.call('modify_tpsl_order', {k: v for k, v in params.items() if v is not None})
@@ -127,6 +128,7 @@ class GeneratedEndpoints:
             slOrderPrice (string, optional): Stop-loss order price
             tpQty (string, optional): Take-profit order quantity(base coin)At least one of tpQty or slQty is required.
             slQty (string, optional): Stop-loss order quantity(base coin)At least one of tpQty or slQty is required.
+        Note: tpOrderPrice / slOrderPrice are optional here: the official TP/SL table marks them 'false' and adds no condition, unlike the trade place_order table.
         """
         params = {'symbol': symbol, 'positionId': positionId, 'tpPrice': tpPrice, 'tpStopType': tpStopType, 'slPrice': slPrice, 'slStopType': slStopType, 'tpOrderType': tpOrderType, 'tpOrderPrice': tpOrderPrice, 'slOrderType': slOrderType, 'slOrderPrice': slOrderPrice, 'tpQty': tpQty, 'slQty': slQty}
         return await self.call('place_tpsl_order', {k: v for k, v in params.items() if v is not None})

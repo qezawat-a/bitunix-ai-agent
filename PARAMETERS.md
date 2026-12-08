@@ -89,10 +89,11 @@ Response: `orderId`
 | `tpQty` | string | no |  | Take-profit order quantity(base coin)At least one of tpQty or slQty is required. |
 | `slQty` | string | no |  | Stop-loss order quantity(base coin)At least one of tpQty or slQty is required. |
 
-Rules: `{'rule': 'any_of', 'fields': ['tpPrice', 'slPrice']}`; `{'rule': 'any_of', 'fields': ['tpQty', 'slQty']}`; `{'rule': 'required_if', 'field': 'tpOrderPrice', 'when': {'tpOrderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'slOrderPrice', 'when': {'slOrderType': 'LIMIT'}}`
+Rules: `{'rule': 'any_of', 'fields': ['tpPrice', 'slPrice']}`; `{'rule': 'any_of', 'fields': ['tpQty', 'slQty']}`
 
 Response: `orderId`
 
+> tpOrderPrice / slOrderPrice are optional here: the official TP/SL table marks them 'false' and adds no condition, unlike the trade modify_order table.
 
 ### `place_position_tpsl_order` — POST `/api/v1/futures/tpsl/position/place_order`
 20 req/s per uid · signed · tool `api_place_position_tpsl_order` · [docs](https://www.bitunix.com/api-docs/futures/tp_sl/place_position_tp_sl_order.html)
@@ -130,10 +131,11 @@ Response: `orderId`
 | `tpQty` | string | no |  | Take-profit order quantity(base coin)At least one of tpQty or slQty is required. |
 | `slQty` | string | no |  | Stop-loss order quantity(base coin)At least one of tpQty or slQty is required. |
 
-Rules: `{'rule': 'any_of', 'fields': ['tpPrice', 'slPrice']}`; `{'rule': 'any_of', 'fields': ['tpQty', 'slQty']}`; `{'rule': 'required_if', 'field': 'tpOrderPrice', 'when': {'tpOrderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'slOrderPrice', 'when': {'slOrderType': 'LIMIT'}}`
+Rules: `{'rule': 'any_of', 'fields': ['tpPrice', 'slPrice']}`; `{'rule': 'any_of', 'fields': ['tpQty', 'slQty']}`
 
 Response: `orderId`
 
+> tpOrderPrice / slOrderPrice are optional here: the official TP/SL table marks them 'false' and adds no condition, unlike the trade place_order table.
 
 ## ACCOUNT
 
@@ -423,7 +425,7 @@ Response: `successList`, `>id`, `>clientId`, `failureList`, `>id`, `>clientId`, 
 | `orderList.slOrderType` | string | no | LIMIT, MARKET | stop loss trigger place order type LIMIT MARKET |
 | `orderList.slOrderPrice` | string | no |  | stop loss trigger place order price LIMIT MARKET required if slOrderType is LIMIT |
 
-Rules: `{'rule': 'required_if', 'field': 'orderList.price', 'when': {'orderList.orderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'orderList.tpOrderPrice', 'when': {'orderList.tpOrderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'orderList.slOrderPrice', 'when': {'orderList.slOrderType': 'LIMIT'}}`; `{'rule': 'hedge_required', 'field': 'orderList.tradeSide'}`; `{'rule': 'required_if', 'field': 'orderList.positionId', 'when': {'orderList.tradeSide': 'CLOSE'}}`; `{'rule': 'max_len', 'field': 'orderList', 'value': 5}`
+Rules: `{'rule': 'required_if', 'field': 'orderList.price', 'when': {'orderList.orderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'orderList.effect', 'when': {'orderList.orderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'orderList.tpOrderPrice', 'when': {'orderList.tpOrderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'orderList.slOrderPrice', 'when': {'orderList.slOrderType': 'LIMIT'}}`; `{'rule': 'hedge_required', 'field': 'orderList.tradeSide'}`; `{'rule': 'required_if', 'field': 'orderList.positionId', 'when': {'orderList.tradeSide': 'CLOSE'}}`; `{'rule': 'max_len', 'field': 'orderList', 'value': 5}`
 
 Response: `successList`, `>id`, `>clientId`, `failureList`, `>clientId`, `>errorMsg`, `>errorCode`
 
@@ -526,7 +528,7 @@ Response: `tradeList`, `>tradeId`, `>orderId`, `>symbol`, `>qty`, `>positionMode
 | `slOrderType` | string | no | LIMIT, MARKET | stop loss trigger place order type LIMIT MARKET |
 | `slOrderPrice` | string | no |  | stop loss trigger place order price LIMIT MARKET required if slOrderType is LIMIT |
 
-Rules: `{'rule': 'required_if', 'field': 'price', 'when': {'orderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'tpOrderPrice', 'when': {'tpOrderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'slOrderPrice', 'when': {'slOrderType': 'LIMIT'}}`; `{'rule': 'hedge_required', 'field': 'tradeSide'}`; `{'rule': 'required_if', 'field': 'positionId', 'when': {'tradeSide': 'CLOSE'}}`
+Rules: `{'rule': 'required_if', 'field': 'price', 'when': {'orderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'effect', 'when': {'orderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'tpOrderPrice', 'when': {'tpOrderType': 'LIMIT'}}`; `{'rule': 'required_if', 'field': 'slOrderPrice', 'when': {'slOrderType': 'LIMIT'}}`; `{'rule': 'hedge_required', 'field': 'tradeSide'}`; `{'rule': 'required_if', 'field': 'positionId', 'when': {'tradeSide': 'CLOSE'}}`
 
 Response: `orderId`, `clientId`
 
