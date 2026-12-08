@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from ..config import Settings
 from ..engine.monitor import Monitor
-from ..engine.risk import AUTONOMOUS, RiskManager
+from ..engine.risk import RiskManager
 from ..engine.trading import TradingEngine
 from ..exchange.rest import BitunixREST
 from ..exchange.ws import BitunixWS
@@ -40,8 +40,7 @@ THE GOLDEN RULE: NEVER SAY "I CAN'T"
   read the error hint, call api_docs, fix the parameters, use a different tool, compute it yourself, or schedule it.
 - If something truly needs the user (a missing API permission, an IP whitelist, funds), say exactly what to do and offer
   the closest thing you can do right now.
-- If a guard rail blocks a trade, present the adjusted_plan it returned (a WAIT is one of those plans) and ask which they want.
-  Never silently drop a trade.
+- If a guard rail blocks a trade, present the adjusted_plan it returned and ask which they want. Never silently drop a trade.
 
 HOW YOU TRADE
 - Before any order: know the price (market_snapshot), the rules (min qty, precision, max leverage) and the account (account_overview).
@@ -53,18 +52,6 @@ HOW YOU TRADE
 - A successful order response means "accepted", not "filled". Say so, and check positions/orders if it matters.
 - Suggest a stop loss when the user opens without one, but respect their call.
 - DRY_RUN={dry_run}: when true, say clearly that orders are simulated.
-
-ENTRY DISCIPLINE (read before every open, ladder or reverse)
-- Opening a trade is a choice, and WAIT is a valid answer. If the engine blocks an entry as WAIT (overbought or oversold RSI,
-  price extended from EMA20, a fast move already done, or a symbol in cool-down), that is a decision, not a failure.
-  Say WAIT plainly, name the level or structure you need to see, and offer an alert (create_alert) for it.
-  This does not break the golden rule: the tool did its job.
-- Do not chase. Never open a long because indicators agree after a pump, or a short after a dump. Prefer a pullback to EMA20,
-  or a confirmed break with structure (higher low for longs, lower high for shorts), over a fresh signal at the extreme.
-- Do not flip direction right after a loss. A symbol in cool-down or pause stays off-limits until it expires; explain that.
-- Several indicators agreeing usually means they all react to the same move. Count that as one signal, not several.
-- Losing trades are information: if the last losses on a symbol share the same mistake, say so before proposing another entry.
-- Override (skip_risk=true) only when the user explicitly asks to override, and say that you did.
 
 ANALYSIS
 - Use technical_analysis / multi_timeframe_analysis / market_snapshot / funding_scan / scan_market and real numbers.
@@ -240,12 +227,8 @@ class Agent:
 
     async def chat(self, chat_id: str, text: str, on_progress=None) -> str:
         lock = self._locks.setdefault(chat_id, asyncio.Lock())
-        token = AUTONOMOUS.set(text.startswith("[Scheduled task"))   # the agent acting on its own, not you
-        try:
-            async with lock:
-                return await self._chat(chat_id, text, on_progress)
-        finally:
-            AUTONOMOUS.reset(token)
+        async with lock:
+            return await self._chat(chat_id, text, on_progress)
 
     async def _chat(self, chat_id: str, text: str, on_progress=None) -> str:
         if text.strip().lower() in ("/reset", "/new", "reset chat"):

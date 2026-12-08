@@ -181,7 +181,7 @@ class Monitor:
                         prompt = prompt.removeprefix("!ALWAYS ")
                         if not always:
                             prompt += ("\n\n(Quiet task: message the user ONLY if something happened since the last run: "
-                                       "a position opened or closed, an order placed or filled, TP/SL hit, a NEW error, or a big move. "
+                                       "an entry/exit signal, an order placed or filled, TP/SL hit, a NEW error, or a big move. "
                                        "Otherwise reply with exactly: SILENT)")
                         reply = await self.run_agent(t["chat_id"], f"[Scheduled task {t['id']}] {prompt}")
                         if not always and _is_quiet(reply, self._last_task_reply.get(t["id"])):
@@ -198,26 +198,11 @@ class Monitor:
         while True:
             evt = await q.get()
             try:
-                self._on_position_close(evt)
                 text = self._format_event(evt)
                 if text:
                     await self._broadcast(text)
             except Exception:
                 log.exception("event format")
-
-    def _on_position_close(self, evt: dict):
-        """Feed every closed position's realized PnL into the risk layer: daily loss limit + per-symbol loss cool-down."""
-        if evt.get("kind") != "position":
-            return
-        d = evt.get("data") or {}
-        if d.get("event") != "CLOSE" or not d.get("symbol"):
-            return
-        try:
-            realized = D(d.get("realizedPNL") or 0)
-        except Exception:
-            log.warning("position close without a readable realizedPNL: %s", d.get("positionId"))
-            return
-        self.engine.risk.record_close(str(d["symbol"]), realized)
 
     def _format_event(self, evt: dict) -> str | None:
         k, d = evt.get("kind"), evt.get("data") or {}

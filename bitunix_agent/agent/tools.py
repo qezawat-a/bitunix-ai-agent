@@ -66,15 +66,6 @@ def _obj(props: dict, required: list[str] | None = None) -> dict:
     return {"type": "object", "properties": props, **({"required": required} if required else {})}
 
 
-def opens_position(method: str, path: str, body: dict) -> bool:
-    """True for a POST that places an order which is NOT a close (tradeSide OPEN, or no tradeSide given).
-    TP/SL placement and close orders are allowed through raw_request; anything that opens exposure is not."""
-    if method.upper() != "POST" or "tpsl" in path or not ("place_order" in path or "batch_order" in path):
-        return False
-    sides = [body.get("tradeSide")] + [o.get("tradeSide") for o in (body.get("orderList") or []) if isinstance(o, dict)]
-    return any(t != "CLOSE" for t in sides)
-
-
 S = {"type": "string"}
 N = {"type": "number"}
 I = {"type": "integer"}
@@ -189,10 +180,9 @@ def build_tools() -> dict[str, Tool]:
         return await ctx.services.engine.close_all(symbol)
 
     @add("reverse_position", "Close the position and open the same size in the opposite direction.",
-         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]},
-               "skip_risk": _d("only when the user explicitly overrides the entry guard", B)}, ["symbol"]), mutating=True)
-    async def _rev(ctx, symbol, side=None, skip_risk=False):
-        return await ctx.services.engine.reverse_position(symbol, side, skip_risk=skip_risk)
+         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}}, ["symbol"]), mutating=True)
+    async def _rev(ctx, symbol, side=None):
+        return await ctx.services.engine.reverse_position(symbol, side)
 
     @add("set_tpsl", "Set or change take-profit / stop-loss on an open position. No qty/percent = whole-position TP/SL "
          "(modified if one exists); qty/percent or LIMIT trigger orders = partial TP/SL order.",
@@ -235,8 +225,7 @@ def build_tools() -> dict[str, Tool]:
 
     @add("ladder_orders", "Scale in with several LIMIT orders evenly spaced between price_from and price_to.",
          _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "total_qty": N, "total_notional_usdt": N,
-               "price_from": N, "price_to": N, "count": I, "leverage": I, "take_profit": N, "stop_loss": N,
-               "skip_risk": _d("only when the user explicitly overrides the entry guard", B)},
+               "price_from": N, "price_to": N, "count": I, "leverage": I, "take_profit": N, "stop_loss": N},
               ["symbol", "side", "price_from", "price_to"]), mutating=True)
     async def _ladder(ctx, **a):
         return await ctx.services.engine.ladder_orders(**a)
@@ -457,10 +446,6 @@ def build_tools() -> dict[str, Tool]:
     @add("raw_request", "Signed request to any Bitunix futures path (for endpoints added after this build). GET params go in params, POST in params as body.",
          _obj({"method": {"type": "string", "enum": ["GET", "POST"]}, "path": S, "params": {"type": "object"}, "signed": B}, ["method", "path"]), mutating=True)
     async def _raw(ctx, method, path, params=None, signed=True):
-        if opens_position(method, path, params or {}):
-            return {"ok": False, "blocked": True,
-                    "why": "raw_request cannot open positions: it would skip the entry guard, cool-downs and size rules.",
-                    "use": "open_position, ladder_orders or reverse_position (they run every check first)."}
         if method == "GET":
             return await ctx.services.rest.request("GET", path, query=params or {}, signed=signed)
         return await ctx.services.rest.request("POST", path, body=params or {}, signed=signed)

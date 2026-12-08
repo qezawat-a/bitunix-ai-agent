@@ -17,7 +17,6 @@ from decimal import Decimal
 from typing import Any
 
 from ..config import Settings
-from .risk import AUTONOMOUS
 from ..exchange.errors import BitunixAPIError
 from ..exchange.rest import BitunixREST
 from ..exchange.symbols import D, SymbolCache, normalize_symbol
@@ -133,26 +132,6 @@ class TradingEngine:
                     "last_open_time": candles[-1]["time"] if candles else None})
         return out
 
-    def _guard_applies(self, skip_risk: bool = False) -> bool:
-        """Cool-downs and don't-chase block the AGENT acting on its own (scheduled tasks). Your own chat and
-        button actions are not blocked unless RISK_GUARD_MANUAL=true; they get warnings instead."""
-        if skip_risk:
-            return False
-        return bool(AUTONOMOUS.get() or self.s.risk_guard_manual)
-
-    async def entry_context(self, symbol: str, intervals=("15m", "1h")) -> dict:
-        """Entry-guard inputs: RSI, distance from EMA20 (ATRs) and recent move per interval. Errors are kept per
-        interval so the guard can fail closed on them instead of crashing the order."""
-        symbol = normalize_symbol(symbol)
-        out: dict[str, dict] = {}
-        for iv in intervals:
-            try:
-                candles = await self.rest.get_kline(symbol=symbol, interval=iv, limit=100)
-                out[iv] = indicators.entry_context(candles, lookback=self.s.recent_move_bars)
-            except Exception as e:  # noqa: BLE001 - reported to the guard, not raised
-                out[iv] = {"error": str(e)}
-        return out
-
     async def multi_timeframe(self, symbol: str, intervals=("15m", "1h", "4h", "1d")) -> dict:
         res = await asyncio.gather(*(self.technical_analysis(symbol, iv) for iv in intervals), return_exceptions=True)
         return {iv: (r if not isinstance(r, Exception) else {"error": str(r)}) for iv, r in zip(intervals, res)}
@@ -254,7 +233,7 @@ class TradingEngine:
                             margin_mode: str | None = None, take_profit=None, stop_loss=None, tp_stop_type: str = "MARK_PRICE",
                             sl_stop_type: str = "MARK_PRICE", tp_order_type: str = "MARKET", sl_order_type: str = "MARKET",
                             tp_order_price=None, sl_order_price=None, effect: str = "GTC", client_id: str | None = None,
-                            skip_risk: bool = False, _flip: bool = False) -> dict:
+                            skip_risk: bool = False) -> dict:
         symbol = normalize_symbol(symbol)
         side = direction(side)
         order_type = order_type.upper()
@@ -284,9 +263,7 @@ class TradingEngine:
             equity = D(acct.get("available", 0)) + D(acct.get("margin", 0)) + D(acct.get("crossUnrealizedPNL", 0))
         except Exception:
             pass
-        entry = await self.entry_context(symbol) if (self.s.entry_guard and not skip_risk and not _flip) else None
-        verdict = self.risk.check_open(symbol=symbol, qty=q, price=ref, leverage=lev, stop_loss=sl, equity=equity, side=side,
-                                       entry=entry, flip=_flip, guarded=self._guard_applies(skip_risk))
+        verdict = self.risk.check_open(symbol=symbol, qty=q, price=ref, leverage=lev, stop_loss=sl, equity=equity, side=side)
         if not verdict.ok and not skip_risk:
             return {"ok": False, "stage": "risk", **verdict.to_dict(), "qty": fmt_decimal(q), "price": str(ref),
                     "hint": "Offer the adjusted_plan to the user, or resend with skip_risk=true if the user explicitly overrides."}
@@ -312,8 +289,7 @@ class TradingEngine:
             results = []
             for i in range(0, len(chunks), 5):
                 results.append(await self.rest.batch_order(symbol=symbol, orderList=[{"qty": c, **base} for c in chunks[i:i + 5]]))
-        notes = {"risk_notes": verdict.warnings} if verdict.warnings else {}
-        return {**notes, "ok": True, "symbol": symbol, "direction": side, "qty": fmt_decimal(q), "sizing": how, "order_type": order_type,
+        return {"ok": True, "symbol": symbol, "direction": side, "qty": fmt_decimal(q), "sizing": how, "order_type": order_type,
                 "price": str(price) if price is not None else f"market (~{mark})", "leverage": lev, "take_profit": str(tp) if tp else None,
                 "stop_loss": str(sl) if sl else None, "chunks": [fmt_decimal(c) for c in chunks], "setup": setup, "result": results,
                 "warnings": verdict.warnings,
@@ -331,7 +307,6 @@ class TradingEngine:
         pqty = D(pos["qty"])
         if qty is None and (percent is None or float(percent) >= 100) and order_type.upper() == "MARKET":
             res = await self.rest.flash_close_position(positionId=pos["positionId"])
-            self.risk.mark_exit(symbol)
             return {"ok": True, "method": "flash_close_position", "position": pos, "result": res}
         q = D(qty) if qty is not None else pqty * D(percent) / 100
         q = min(rules.round_qty(q, "down"), pqty)
@@ -345,32 +320,19 @@ class TradingEngine:
         # official HEDGE table: close long = side BUY + tradeSide CLOSE; close short = side SELL + tradeSide CLOSE (+ positionId)
         used = {**common, "side": "BUY" if is_long else "SELL", "tradeSide": "CLOSE", "positionId": pos["positionId"]}
         res = await self.rest.place_order(**used)
-        self.risk.mark_exit(symbol)
         return {"ok": True, "method": "place_order", "mode": "HEDGE", "closed_qty": fmt_decimal(q), "of": str(pqty), "request": used, "result": res}
 
     async def close_all(self, symbol: str | None = None) -> dict:
         kw = {"symbol": normalize_symbol(symbol)} if symbol else {}
         return {"ok": True, "result": await self.rest.close_all_position(**kw)}
 
-    async def reverse_position(self, symbol: str, side: str | None = None, skip_risk: bool = False) -> dict:
-        symbol = normalize_symbol(symbol)
+    async def reverse_position(self, symbol: str, side: str | None = None) -> dict:
         pos = await self.find_position(symbol, side)
         if not pos:
             return {"ok": False, "problems": ["no position to reverse"]}
-        new_side = "SHORT" if pos_is_long(pos) else "LONG"
-        # Autonomous flips are vetted BEFORE anything is closed, so a refused flip leaves the position untouched.
-        # Your own reverse (button/chat) goes straight through: you decided, so only the size/leverage rules apply.
-        if self._guard_applies(skip_risk):
-            entry = await self.entry_context(symbol) if self.s.entry_guard else None
-            ev = self.risk.check_entry_only(symbol=symbol, side=new_side, entry=entry, guarded=True)
-            if not ev.ok:
-                return {"ok": False, "stage": "risk", "position_untouched": True, **ev.to_dict(),
-                        "hint": "Nothing was closed. Offer the WAIT plan to the user, or resend with skip_risk=true if they explicitly override."}
         closed = await self.close_position(symbol=symbol, position_id=pos["positionId"])
-        if not closed.get("ok"):
-            return {"ok": False, "closed": closed, "problems": ["close failed, so no flip was opened"]}
-        opened = await self.open_position(symbol=symbol, side=new_side, qty=pos["qty"],
-                                          leverage=int(pos.get("leverage") or 0) or None, skip_risk=skip_risk, _flip=True)
+        new_side = "SHORT" if pos_is_long(pos) else "LONG"
+        opened = await self.open_position(symbol=symbol, side=new_side, qty=pos["qty"], leverage=int(pos.get("leverage") or 0) or None)
         return {"ok": True, "closed": closed, "opened": opened}
 
     # ------------------------------------------------------------------ TP/SL
@@ -538,8 +500,7 @@ class TradingEngine:
 
     # ------------------------------------------------------------------ ladders
     async def ladder_orders(self, *, symbol: str, side: str, total_qty=None, total_notional_usdt=None, price_from, price_to,
-                            count: int = 5, leverage: int | None = None, take_profit=None, stop_loss=None,
-                            skip_risk: bool = False) -> dict:
+                            count: int = 5, leverage: int | None = None, take_profit=None, stop_loss=None) -> dict:
         """Scale in with up to N limit orders evenly spaced between two prices (batch_order, 5 per request)."""
         symbol = normalize_symbol(symbol)
         side = direction(side)
@@ -551,11 +512,6 @@ class TradingEngine:
         each = rules.round_qty(tq / count)
         if each < rules.min_trade_volume:
             return {"ok": False, "problems": [f"each order {each} < minTradeVolume {rules.min_trade_volume}; use fewer orders or more size"]}
-        if self.s.entry_guard and self._guard_applies(skip_risk):
-            ev = self.risk.check_entry_only(symbol=symbol, side=side, entry=await self.entry_context(symbol))
-            if not ev.ok:
-                return {"ok": False, "stage": "risk", **ev.to_dict(),
-                        "hint": "Offer the adjusted_plan (wait) to the user, or resend with skip_risk=true if the user explicitly overrides."}
         await self.ensure_leverage_and_mode(symbol, leverage, None)
         orders = []
         for p in prices:

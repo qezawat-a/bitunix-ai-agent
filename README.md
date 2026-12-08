@@ -21,7 +21,7 @@ Built straight from the official Bitunix futures docs (snapshot of all 50 pages 
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
 cp .env.example .env                                    # fill in keys
-pytest                                                  # 171 tests, offline + live public API
+pytest                                                  # 111 tests, offline + live public API
 python -m bitunix_agent --check                         # verifies keys, signature, permissions
 python -m bitunix_agent --cli                           # chat in the terminal
 python -m bitunix_agent                                 # Telegram + Slack + HTTP API together
@@ -68,21 +68,6 @@ Every failure comes back to the model as a structured error with the official me
 - Every exchange action is journaled in SQLite (`trade_journal` tool, `/v1/journal`).
 - Telegram/Slack allow lists by user id; HTTP API protected by a bearer token.
 - POST requests are never blindly re-sent after a network error; every order carries a clientId so state can be checked.
-- **Entry discipline (on by default, `RISK_ENTRY_GUARD=true`):** an entry is refused with a WAIT plan when price is already
-  chasing: RSI14 above `RISK_MAX_RSI_LONG` (70) for a long or below `RISK_MIN_RSI_SHORT` (30) for a short, more than
-  `RISK_MAX_EXTENSION_ATR` (2) ATRs from EMA20, or a move over `RISK_MAX_RECENT_MOVE_PCT` (10%) in the last `RISK_RECENT_MOVE_BARS` (8) bars.
-  Checked on 15m and 1h, and it fails closed if candles can't be read. Applies to open, reverse and ladder orders.
-- **Loss cool-down:** after a losing close the symbol gets no new entry on either side for `RISK_LOSS_COOLDOWN_MIN` (30) minutes.
-  After `RISK_MAX_CONSEC_LOSSES` (2) losing closes in a row it pauses for `RISK_LOSS_PAUSE_MIN` (120) minutes.
-- **Re-entry cool-down (`RISK_REENTRY_COOLDOWN_MIN`, 15):** after ANY close, win or loss, no new entry on that symbol
-  (either side) for 15 minutes. `reverse_position` checks this before it closes anything, so a refused flip changes nothing.
-  Raw API calls can't open positions: `raw_request` refuses non-close `place_order`/`batch_order`, so every entry goes
-  through the checks above.
-- **Who the guards hold:** the agent's own actions (scheduled tasks) are blocked by the cool-downs and don't-chase rules.
-  Your own chat or button actions (close, reverse, open) are not blocked; you get a warning in the result instead.
-  Set `RISK_GUARD_MANUAL=true` to hold your own orders to the same rules. Kill switch, leverage, size and daily loss limit always apply.
-- Default leverage cap is now 10x (`RISK_MAX_LEVERAGE`). Closed-position PnL feeds `RISK_DAILY_LOSS_LIMIT`, which was not wired before.
-- `skip_risk=true` is the only override, and the agent is told to use it only when the user explicitly asks.
 
 ## Doc vs live-API differences handled for you
 Verified against the live API on 2026-11-26:

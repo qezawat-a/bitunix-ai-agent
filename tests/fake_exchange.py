@@ -20,19 +20,6 @@ class FakeExchange:
         self.tpsl = []
         self.reject_first_close = None
 
-    # Flat, neutral market by default: RSI ~50, price on EMA20, no fast move -> entry guard passes.
-    # Set fx.kline_closes = [...] (oldest -> newest) in a test to simulate a pump or a dump.
-    kline_closes = None
-
-    def klines(self, n: int = 100):
-        closes = self.kline_closes or [float(self.mark) + (0.5 if i % 2 else -0.5) for i in range(n)]
-        out = []
-        for i, c in enumerate(closes[-n:]):
-            c = float(c)
-            out.append({"time": str(1_700_000_000_000 + i * 900_000), "open": str(c), "high": str(c * 1.001),
-                        "low": str(c * 0.999), "close": str(c), "baseVol": "10", "quoteVol": "1"})
-        return list(reversed(out))
-
     def ok(self, data):
         return httpx.Response(200, json={"code": 0, "data": data, "msg": "Success"})
 
@@ -49,8 +36,6 @@ class FakeExchange:
         if p.endswith("/market/tickers"):
             return self.ok([{"symbol": "BTCUSDT", "markPrice": self.mark, "lastPrice": self.mark, "open": "59000", "last": self.mark,
                              "quoteVol": "1", "baseVol": "1", "high": "61000", "low": "58000"}])
-        if p.endswith("/market/kline"):
-            return self.ok(self.klines())   # newest first, like the live API
         if p.endswith("/market/depth"):
             return self.ok({"asks": [["60000.1", "1"]], "bids": [["60000", "2"]]})
         if p.endswith("/position/get_position_tiers"):
