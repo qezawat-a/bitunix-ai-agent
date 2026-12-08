@@ -8,7 +8,13 @@ from typing import Any
 
 
 def D(x: Any) -> Decimal:
-    return Decimal(str(x))
+    """Convert to Decimal with fallback to 0 for None/empty/invalid values."""
+    if x is None or x == "":
+        return Decimal("0")
+    try:
+        return Decimal(str(x))
+    except Exception:  # Handles invalid strings like "None" from API nulls
+        return Decimal("0")
 
 
 @dataclass
@@ -46,8 +52,7 @@ class SymbolRules:
         return cls(
             symbol=d["symbol"], base=d.get("base", ""), quote=d.get("quote", ""),
             min_trade_volume=D(d.get("minTradeVolume", "0")),
-            min_buy_price_offset=D(d.get("minBuyPriceOffset", "0")),
-            max_sell_price_offset=D(d.get("maxSellPriceOffset", "0")),
+            min_buy_price_offset=D(d.get("minBuyPriceOffset")), max_sell_price_offset=D(d.get("maxSellPriceOffset")),
             max_limit_order_volume=D(d.get("maxLimitOrderVolume", "0")),
             max_market_order_volume=D(d.get("maxMarketOrderVolume", "0")),
             base_precision=int(d.get("basePrecision", 8)), quote_precision=int(d.get("quotePrecision", 8)),
