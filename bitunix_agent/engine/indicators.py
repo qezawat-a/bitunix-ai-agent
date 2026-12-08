@@ -175,23 +175,3 @@ def summarize(candles: list[dict]) -> dict:
         "recent_swing_highs": [r(x) for x in rh], "recent_swing_lows": [r(x) for x in rl],
         "trend": trend,
     }
-
-
-def entry_context(candles: list[dict], lookback: int = 8) -> dict:
-    """Where price sits right now, for the entry guard: RSI(14), distance from EMA20 in ATRs (signed),
-    and the % move over the last `lookback` bars. A long into RSI > 70 or far above EMA20 is chasing a move
-    that has already happened; this is what the guard checks before an order is sent."""
-    c = [float(x["close"]) for x in candles]
-    h = [float(x["high"]) for x in candles]
-    l = [float(x["low"]) for x in candles]
-    if len(c) < 30:
-        return {"error": f"need >= 30 candles, got {len(c)}"}
-    last = c[-1]
-    e20 = ema(c, 20)[-1]
-    a = atr(h, l, c)[-1]
-    r = rsi(c)[-1]
-    ext = (last - e20) / a if (e20 is not None and a) else None
-    move = (last / c[-1 - lookback] - 1) * 100 if len(c) > lookback and c[-1 - lookback] else None
-    def r2(x, p=2):
-        return None if x is None else round(x, p)
-    return {"last": last, "rsi14": r2(r), "ext_atr": r2(ext), "move_pct_lookback": r2(move), "lookback_bars": lookback}

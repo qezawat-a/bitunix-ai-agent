@@ -25,7 +25,7 @@ def posts(fx, suffix):
 
 @pytest.mark.asyncio
 async def test_open_long_by_margin_sets_leverage_and_rounds():
-    fx, rest, eng = make(max_leverage=50)   # default RISK_MAX_LEVERAGE is 10 now; this test is about sizing
+    fx, rest, eng = make()
     r = await eng.open_position(symbol="btc", side="long", margin_usdt=100, leverage=20, stop_loss=59000, take_profit=62000)
     assert r["ok"], r
     assert posts(fx, "/change_leverage")[0]["leverage"] == 20
