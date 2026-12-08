@@ -261,8 +261,18 @@ class Agent:
                     "set LLM_MODEL=deepseek-chat   (optional)\n"
                     "No .env editing needed.")
         user = {"role": "user", "content": text}
-        self.db.add_message(chat_id, user)
-        history = _trim(self.db.history(chat_id, 60))
+        # A scheduled task starts from a clean slate every run. Before, it read the last 60 chat messages, which
+        # were mostly its own earlier reports: the model copied the previous CONFIDENCE number (53, 58, 61, 62...)
+        # instead of scoring fresh data, so a gate like 70 was never reached. Its steps are not stored either,
+        # so they no longer flood your own chat history; only the final report is kept.
+        scheduled = text.startswith("[Scheduled task")
+        if scheduled:
+            history = [user]
+            save = lambda m: None  # noqa: E731
+        else:
+            self.db.add_message(chat_id, user)
+            history = _trim(self.db.history(chat_id, 60))
+            save = lambda m: self.db.add_message(chat_id, m)  # noqa: E731
         schemas = [t.schema() for t in self.tools.values()]
         ctx = ToolContext(chat_id=chat_id, services=self.services)
         reply = ""
@@ -279,7 +289,8 @@ class Agent:
                         out = await self.llm.chat(self._system(), history, schemas)
                     except Exception as e2:
                         log.warning("llm content filter again: %s", e2)
-                        self.db.clear_history(chat_id)
+                        if not scheduled:
+                            self.db.clear_history(chat_id)
                         return ("My language model's provider filtered that message (their safety filter, not me). "
                                 "I cleared our chat history so it won't repeat. Try rephrasing it, e.g. "
                                 "'show my balance' or 'analyze BTCUSDT'. If it keeps happening, switch LLM_PROVIDER/LLM_MODEL in .env.")
@@ -295,7 +306,7 @@ class Agent:
                         for c in textual]}
             msg = out["raw_assistant"]
             history.append(msg)
-            self.db.add_message(chat_id, msg)
+            save(msg)
             if not out["tool_calls"]:
                 reply = out["content"]
                 break
@@ -308,10 +319,14 @@ class Agent:
             for c, r in zip(out["tool_calls"], results):
                 tmsg = {"role": "tool", "tool_call_id": c["id"], "content": _clip(json.dumps(r, default=str, ensure_ascii=False))}
                 history.append(tmsg)
-                self.db.add_message(chat_id, tmsg)
+                save(tmsg)
         else:
             reply = out.get("content") or "I ran many steps on this. Here is where things stand; tell me how to continue."
-        return clean_reply(reply) or "Done."
+        final = clean_reply(reply) or "Done."
+        if scheduled:   # keep only the report, so you can ask about it later
+            self.db.add_message(chat_id, user)
+            self.db.add_message(chat_id, {"role": "assistant", "content": final})
+        return final
 
     async def _local_command(self, text: str) -> str | None:
         """Commands that work without the LLM (so even the LLM key can be set from chat)."""
