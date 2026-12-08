@@ -118,7 +118,7 @@ class Settings:
     max_risk_per_trade_pct: float = field(default_factory=lambda: _f("RISK_MAX_RISK_PER_TRADE_PCT", 0))  # 0 = off
     daily_loss_limit: float = field(default_factory=lambda: _f("RISK_DAILY_LOSS_LIMIT", 0))             # 0 = off
     require_stop_loss: bool = field(default_factory=lambda: _b("RISK_REQUIRE_STOP_LOSS", False))
-    symbol_allowlist: list[str] = field(default_factory=lambda: _list("RISK_SYMBOL_ALLOWLIST"))
+    symbol_allowlist: list[str] = field(default_factory=lambda: _list("RISK_SYMBOL_ALLOWLIST") or [])
 
     # ---------------- Entry discipline: don't chase, don't re-enter right after a loss
     entry_guard: bool = field(default_factory=lambda: _b("RISK_ENTRY_GUARD", False))          # block entries into extended moves
