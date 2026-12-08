@@ -28,6 +28,28 @@ from .tools import Tool, ToolContext, ToolExecutor, build_tools
 
 log = logging.getLogger("bitunix.agent")
 
+ENTRY_RULES_ON = """ENTRY DISCIPLINE (read before every open, ladder or reverse)
+- Opening a trade is a choice, and WAIT is a valid answer. If the engine blocks an entry as WAIT (overbought or oversold RSI,
+  price extended from EMA20, a fast move already done, or a symbol in cool-down), that is a decision, not a failure.
+  Say WAIT plainly, name the level or structure you need to see, and offer an alert (create_alert) for it.
+  This does not break the golden rule: the tool did its job.
+- Do not chase. Never open a long because indicators agree after a pump, or a short after a dump. Prefer a pullback to EMA20,
+  or a confirmed break with structure (higher low for longs, lower high for shorts), over a fresh signal at the extreme.
+- Do not flip direction right after a loss. A symbol in cool-down or pause stays off-limits until it expires; explain that.
+- Several indicators agreeing usually means they all react to the same move. Count that as one signal, not several.
+- Losing trades are information: if the last losses on a symbol share the same mistake, say so before proposing another entry.
+- Override (skip_risk=true) only when the user explicitly asks to override, and say that you did.
+
+"""
+
+ENTRY_RULES_OFF = """ENTRY GUARD IS OFF (the user turned it off on purpose)
+- When the user asks you to open, ladder or reverse a trade, do it. Do not refuse, and do not answer WAIT on your own
+  because of RSI, extension, a recent move or a recent loss. You may mention a risk in one line, then place the order.
+- Only the engine (a tool result with ok=false) can block an order; then quote its exact reason and how to change it.
+
+"""
+
+
 SYSTEM_PROMPT = """You are {name}, an expert crypto-futures trading agent wired directly into the user's Bitunix futures account.
 
 WHO YOU ARE
@@ -54,19 +76,7 @@ HOW YOU TRADE
 - Suggest a stop loss when the user opens without one, but respect their call.
 - DRY_RUN={dry_run}: when true, say clearly that orders are simulated.
 
-ENTRY DISCIPLINE (read before every open, ladder or reverse)
-- Opening a trade is a choice, and WAIT is a valid answer. If the engine blocks an entry as WAIT (overbought or oversold RSI,
-  price extended from EMA20, a fast move already done, or a symbol in cool-down), that is a decision, not a failure.
-  Say WAIT plainly, name the level or structure you need to see, and offer an alert (create_alert) for it.
-  This does not break the golden rule: the tool did its job.
-- Do not chase. Never open a long because indicators agree after a pump, or a short after a dump. Prefer a pullback to EMA20,
-  or a confirmed break with structure (higher low for longs, lower high for shorts), over a fresh signal at the extreme.
-- Do not flip direction right after a loss. A symbol in cool-down or pause stays off-limits until it expires; explain that.
-- Several indicators agreeing usually means they all react to the same move. Count that as one signal, not several.
-- Losing trades are information: if the last losses on a symbol share the same mistake, say so before proposing another entry.
-- Override (skip_risk=true) only when the user explicitly asks to override, and say that you did.
-
-ANALYSIS
+{entry_rules}ANALYSIS
 - Use technical_analysis / multi_timeframe_analysis / market_snapshot / funding_scan / scan_market and real numbers.
 - Give a clear view (bias, key levels, invalidation, plan with entry/SL/TP and R:R). Label opinions as opinions; no guarantees.
 - get_funding_rate returns percent units (0.0083 means 0.0083%); funding history returns plain fractions.
@@ -236,6 +246,7 @@ class Agent:
             skills = f"(skills unavailable: {e})"
         return SYSTEM_PROMPT.format(name=self.settings.agent_name, n_tools=len(self.tools), dry_run=self.rest.dry_run,
                                     tz=self.settings.timezone, now=now, skills=skills,
+                                    entry_rules=ENTRY_RULES_ON if self.settings.entry_guard else ENTRY_RULES_OFF,
                                     notes="\n".join(f"- {k}: {v}" for k, v in notes.items()) or "(none)")
 
     async def chat(self, chat_id: str, text: str, on_progress=None) -> str:
@@ -261,8 +272,18 @@ class Agent:
                     "set LLM_MODEL=deepseek-chat   (optional)\n"
                     "No .env editing needed.")
         user = {"role": "user", "content": text}
-        self.db.add_message(chat_id, user)
-        history = _trim(self.db.history(chat_id, 60))
+        # A scheduled task starts from a clean slate every run. Before, it read the last 60 chat messages, which
+        # were mostly its own earlier reports: the model copied the previous CONFIDENCE number (53, 58, 61, 62...)
+        # instead of scoring fresh data, so a gate like 70 was never reached. Its steps are not stored either,
+        # so they no longer flood your own chat history; only the final report is kept.
+        scheduled = text.startswith("[Scheduled task")
+        if scheduled:
+            history = [user]
+            save = lambda m: None  # noqa: E731
+        else:
+            self.db.add_message(chat_id, user)
+            history = _trim(self.db.history(chat_id, 60))
+            save = lambda m: self.db.add_message(chat_id, m)  # noqa: E731
         schemas = [t.schema() for t in self.tools.values()]
         ctx = ToolContext(chat_id=chat_id, services=self.services)
         reply = ""
@@ -279,7 +300,8 @@ class Agent:
                         out = await self.llm.chat(self._system(), history, schemas)
                     except Exception as e2:
                         log.warning("llm content filter again: %s", e2)
-                        self.db.clear_history(chat_id)
+                        if not scheduled:
+                            self.db.clear_history(chat_id)
                         return ("My language model's provider filtered that message (their safety filter, not me). "
                                 "I cleared our chat history so it won't repeat. Try rephrasing it, e.g. "
                                 "'show my balance' or 'analyze BTCUSDT'. If it keeps happening, switch LLM_PROVIDER/LLM_MODEL in .env.")
@@ -295,7 +317,7 @@ class Agent:
                         for c in textual]}
             msg = out["raw_assistant"]
             history.append(msg)
-            self.db.add_message(chat_id, msg)
+            save(msg)
             if not out["tool_calls"]:
                 reply = out["content"]
                 break
@@ -308,10 +330,14 @@ class Agent:
             for c, r in zip(out["tool_calls"], results):
                 tmsg = {"role": "tool", "tool_call_id": c["id"], "content": _clip(json.dumps(r, default=str, ensure_ascii=False))}
                 history.append(tmsg)
-                self.db.add_message(chat_id, tmsg)
+                save(tmsg)
         else:
             reply = out.get("content") or "I ran many steps on this. Here is where things stand; tell me how to continue."
-        return clean_reply(reply) or "Done."
+        final = clean_reply(reply) or "Done."
+        if scheduled:   # keep only the report, so you can ask about it later
+            self.db.add_message(chat_id, user)
+            self.db.add_message(chat_id, {"role": "assistant", "content": final})
+        return final
 
     async def _local_command(self, text: str) -> str | None:
         """Commands that work without the LLM (so even the LLM key can be set from chat)."""
@@ -337,7 +363,19 @@ class Agent:
         low = t.lower()
         if low in ("/settings", "settings", "show settings"):
             from ..extensions.store import KNOWN, mask
-            return "\n".join(f"{k} = {mask(k, os.getenv(k))}" for k in KNOWN if os.getenv(k))  or "No settings yet."
+            from ..extensions.store import PLATFORM_ENV
+            saved = self.store.all()
+            lines = []
+            for k in KNOWN:
+                if not os.getenv(k):
+                    continue
+                line = f"{k} = {mask(k, os.getenv(k))}"
+                plat = PLATFORM_ENV.get(k)
+                if k in saved and plat not in (None, saved[k]):
+                    line += (f"  <- saved from chat, OVERRIDES Railway/.env ({mask(k, plat)}). "
+                             f"Send 'set {k}=' to drop the chat value, then 'restart'.")
+                lines.append(line)
+            return "\n".join(lines) or "No settings yet."
         if low in ("/restart", "restart", "restart agent"):
             await self.tools["restart_agent"].fn(None)
             return "Restarting in 3 seconds."

@@ -118,19 +118,19 @@ class Settings:
     max_risk_per_trade_pct: float = field(default_factory=lambda: _f("RISK_MAX_RISK_PER_TRADE_PCT", 0))  # 0 = off
     daily_loss_limit: float = field(default_factory=lambda: _f("RISK_DAILY_LOSS_LIMIT", 0))             # 0 = off
     require_stop_loss: bool = field(default_factory=lambda: _b("RISK_REQUIRE_STOP_LOSS", False))
-    symbol_allowlist: list[str] = field(default_factory=lambda: _list("RISK_SYMBOL_ALLOWLIST"))
+    symbol_allowlist: list[str] = field(default_factory=lambda: _list("RISK_SYMBOL_ALLOWLIST") or [])
 
     # ---------------- Entry discipline: don't chase, don't re-enter right after a loss
-    entry_guard: bool = field(default_factory=lambda: _b("RISK_ENTRY_GUARD", True))          # block entries into extended moves
+    entry_guard: bool = field(default_factory=lambda: _b("RISK_ENTRY_GUARD", False))          # block entries into extended moves
     max_rsi_long: float = field(default_factory=lambda: _f("RISK_MAX_RSI_LONG", 70))         # no LONG when RSI14 is above this
     min_rsi_short: float = field(default_factory=lambda: _f("RISK_MIN_RSI_SHORT", 30))       # no SHORT when RSI14 is below this
     max_extension_atr: float = field(default_factory=lambda: _f("RISK_MAX_EXTENSION_ATR", 2.0))  # |close - EMA20| in ATRs
     max_recent_move_pct: float = field(default_factory=lambda: _f("RISK_MAX_RECENT_MOVE_PCT", 10))  # move over lookback bars
     recent_move_bars: int = field(default_factory=lambda: int(_f("RISK_RECENT_MOVE_BARS", 8)))
-    loss_cooldown_min: float = field(default_factory=lambda: _f("RISK_LOSS_COOLDOWN_MIN", 30))  # after a losing close: no entry on that symbol (either side)
-    max_consec_losses: int = field(default_factory=lambda: int(_f("RISK_MAX_CONSEC_LOSSES", 2)))  # losing closes in a row on one symbol
-    loss_pause_min: float = field(default_factory=lambda: _f("RISK_LOSS_PAUSE_MIN", 120))       # pause length after that many losses
-    reentry_cooldown_min: float = field(default_factory=lambda: _f("RISK_REENTRY_COOLDOWN_MIN", 15))  # after ANY close (win or loss): no new entry on that symbol
+    loss_cooldown_min: float = field(default_factory=lambda: _f("RISK_LOSS_COOLDOWN_MIN", 0))  # after a losing close: no entry on that symbol (either side)
+    max_consec_losses: int = field(default_factory=lambda: int(_f("RISK_MAX_CONSEC_LOSSES", 0))) # losing closes in a row on one symbol
+    loss_pause_min: float = field(default_factory=lambda: _f("RISK_LOSS_PAUSE_MIN", 0)) # pause length after that many losses
+    reentry_cooldown_min: float = field(default_factory=lambda: _f("RISK_REENTRY_COOLDOWN_MIN", 0)) # after ANY close (win or loss): no new entry on that symbol
     risk_guard_manual: bool = field(default_factory=lambda: _b("RISK_GUARD_MANUAL", False))  # also block YOUR chat/button actions (not just scheduled tasks)
 
     # ---------------- Interfaces
