@@ -2,6 +2,7 @@
 so the user never has to edit .env (it stays optional)."""
 from __future__ import annotations
 
+import logging
 import os
 import time
 
@@ -55,6 +56,11 @@ def mask(name: str, value: str | None) -> str:
     return value[:4] + "…" + value[-4:] if len(value) > 12 else "••••"
 
 
+# platform (Railway/.env) values that a chat-saved setting overrides: name -> platform value
+log = logging.getLogger("bitunix.settings")
+PLATFORM_ENV: dict[str, str] = {}
+
+
 class SettingsStore:
     def __init__(self, db_path: str):
         self.path = db_path
@@ -85,5 +91,10 @@ def apply_overrides(db_path: str | None = None) -> dict[str, str]:
         vals = SettingsStore(path).all()
     except Exception:
         return {}
+    for k, v in vals.items():   # remember what Railway/.env said, so 'settings' can show a chat value hiding it
+        if k in os.environ and os.environ[k] != v:
+            PLATFORM_ENV[k] = os.environ[k]
+        if v != os.environ.get(k):
+            log.warning("setting %s comes from chat (database) and overrides the platform/.env value", k)
     os.environ.update(vals)
     return vals
