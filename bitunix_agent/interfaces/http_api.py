@@ -13,6 +13,7 @@ GET  /health                  status (no token)
 GET  /v1/models               OpenAI-compatible: lists the "j-rock" model
 POST /v1/chat/completions     OpenAI-compatible chat: any app that takes an OpenAI base URL + key
                               (e.g. Agent Trader) can use J-Rock as its brain. Key = API_TOKEN.
+POST /mcp  (or /mcp/<API_TOKEN>)  MCP server: Claude etc. call J-Rock's tools directly (interfaces/mcp_server.py)
 
 Built on Starlette only (pure Python, no pydantic/Rust), so it installs on Termux/Android.
 """
@@ -29,6 +30,7 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..agent.tools import ToolContext
+from .mcp_server import build_mcp_endpoint
 
 log = logging.getLogger("bitunix.api")
 
@@ -188,6 +190,8 @@ def build_app(agent) -> Starlette:
         finally:
             clients.discard(ws)
 
+    mcp = build_mcp_endpoint(agent, token, _local)
+
     routes = [
         Route("/", health),
         Route("/health", health),
@@ -204,5 +208,7 @@ def build_app(agent) -> Starlette:
         Route("/v1/tasks", guarded(tasks)),
         Route("/v1/journal", guarded(journal)),
         WebSocketRoute("/v1/stream", stream),
+        Route("/mcp", mcp, methods=["GET", "POST", "DELETE"]),
+        Route("/mcp/{tok}", mcp, methods=["GET", "POST", "DELETE"]),
     ]
     return Starlette(routes=routes)
