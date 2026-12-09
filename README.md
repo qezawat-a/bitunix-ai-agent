@@ -139,6 +139,14 @@ Talk to it in Telegram or Slack:
 | "review your code", "fix the bug in X", "clone github.com/me/app and fix its tests" | reads, edits, runs tests, commits and pushes |
 
 The first person who messages the bot becomes its owner (allow-list saved automatically).
+### Use J-Rock's tools from Claude (MCP)
+
+The API also serves an MCP server at `/mcp`. In Claude (Settings, Connectors, Add custom connector) use
+`https://<your-railway-domain>/mcp/<API_TOKEN>`, or `https://<domain>/mcp` with header `Authorization: Bearer <API_TOKEN>`
+for clients that send headers. Claude's own model then does the thinking and calls J-Rock's tools; trades still come back
+PENDING_CONFIRMATION until `confirm_action`. Claude acts only while you chat with it: scheduled tasks and Telegram still use `LLM_*`.
+Keep the URL secret: the token is in it.
+
 The HTTP API refuses remote requests until you `set API_TOKEN=...` because it can run code.
 On Railway, set `DATABASE_URL` (Neon/Postgres) or attach a Volume at `/app/data` so settings, skills and MCP servers
 survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (Railway then redeploys).
