@@ -130,11 +130,17 @@ class _Conn:
                         if self.subs:
                             await self._send_subs("subscribe", list(self.subs.values()))
                         await reader
+                        log.warning("ws %s closed by server: code=%s reason=%r",
+                                    self.name, ws.close_code, ws.close_reason)
                     finally:
                         pinger.cancel()
                         reader.cancel()
             except asyncio.CancelledError:
                 break
+            except websockets.ConnectionClosed as e:
+                rc = e.rcvd
+                log.warning("ws %s closed: code=%s reason=%r", self.name,
+                            rc.code if rc else None, rc.reason if rc else "")
             except Exception as e:  # reconnect on anything
                 log.warning("ws %s error: %r", self.name, e)
             self.connected.clear()
@@ -151,8 +157,28 @@ class _Conn:
             await self.owner._dispatch(raw, self)
 
     async def _pinger(self):
+        """App-level ping plus a stale-socket watchdog.
+
+        A socket can go silent without ever closing (NAT/proxy drop). The gateway answers every
+        ping, so when nothing at all arrived for ``stale_after`` seconds the socket is dead:
+        close it and let ``_run`` reconnect, re-login and re-subscribe.
+        """
+        opened = time.time()
         while True:
             await asyncio.sleep(self.owner.ping_interval)
+            silent = time.time() - max(self.last_msg, opened)
+            if silent > self.owner.stale_after:
+                log.warning("ws %s: no message for %.0fs, reconnecting", self.name, silent)
+                ws = self.ws
+                if ws is not None:
+                    try:
+                        await asyncio.wait_for(ws.close(code=4000, reason="stale"), 5)
+                    except Exception:
+                        pass
+                    transport = getattr(ws, "transport", None)
+                    if transport is not None:
+                        transport.abort()
+                return
             try:
                 await self.send({"op": "ping", "ping": int(time.time())})
             except Exception:
@@ -196,8 +222,10 @@ class _Conn:
 class BitunixWS:
     def __init__(self, api_key: str = "", secret_key: str = "", *, public_url: str = WS_PUBLIC_URL,
                  private_url: str = WS_PRIVATE_URL, ping_interval: float = 15.0, proxy: Any = None,
-                 kline_history: int = 500, trade_history: int = 500):
+                 kline_history: int = 500, trade_history: int = 500, stale_after: float | None = None):
         self.api_key, self.secret_key = api_key, secret_key
+        # no message (not even a pong) for this long = dead socket -> reconnect
+        self.stale_after = stale_after if stale_after is not None else max(3 * ping_interval, 30.0)
         self.public_url, self.private_url = public_url, private_url
         self.ping_interval = ping_interval
         self.proxy = proxy
