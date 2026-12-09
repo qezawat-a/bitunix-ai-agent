@@ -139,6 +139,23 @@ Talk to it in Telegram or Slack:
 | "review your code", "fix the bug in X", "clone github.com/me/app and fix its tests" | reads, edits, runs tests, commits and pushes |
 
 The first person who messages the bot becomes its owner (allow-list saved automatically).
+## Standalone Bitunix MCP server (`bitunix_mcp/`)
+
+A separate server, no LLM, no Telegram, no database: any MCP agent connects with its OWN Bitunix API key + secret.
+Run: `python -m bitunix_mcp` (port `$PORT`, default 8080), or deploy `Dockerfile.mcp` as a second Railway service.
+
+Connect your agent to `https://<domain>/mcp` with headers `X-Bitunix-Api-Key` and `X-Bitunix-Secret-Key`
+(or `Authorization: Bearer KEY:SECRET`). Clients that can't send headers: `https://<domain>/mcp/KEY/SECRET` (keep it secret).
+
+Tools: all official REST endpoints (`api_*`), the smart trading tools (open/close/reverse/ladder, TP/SL, breakeven, sizing,
+liquidation, analysis, scanners) and WebSocket: `live_subscribe`, `live_snapshot`, `live_account_state`, `ws_events`
+(private pushes: orders, positions, TP/SL, balance; poll with `since=last_seq`), `ws_unsubscribe`, `ws_subscriptions`, `ws_status`.
+Orders execute directly (no confirmation). RISK_* env limits still apply. Not included (they need the agent's background
+loop): scheduled tasks, alerts, trailing stop.
+
+Env: `MCP_DRY_RUN=true` simulates orders; `MCP_ALLOWED_API_KEYS=key1,key2` limits who can use the server;
+`MCP_SESSION_IDLE_S` (default 1800) closes idle sessions and their WebSockets.
+
 ### Use J-Rock's tools from Claude (MCP)
 
 The API also serves an MCP server at `/mcp`. In Claude (Settings, Connectors, Add custom connector) use
