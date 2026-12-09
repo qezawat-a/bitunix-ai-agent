@@ -93,14 +93,23 @@ class LLM:
             retries = min(retries, 1)  # auto mode: one short retry, then switch to another model
         for attempt in range(retries + 1):
             try:
+                # the auto-model probe is a 1-line ping: never wait LLM_TIMEOUT (e.g. 600s) on it, or 15 slow
+                # models keep the bot "typing" for hours. LLM_AUTO_PROBE_TIMEOUT, default 25s.
+                tmo = self.timeout
+                if self._probing:
+                    try:
+                        pt = max(5.0, float(os.getenv("LLM_AUTO_PROBE_TIMEOUT", "25")))
+                    except ValueError:
+                        pt = 25.0
+                    tmo = httpx.Timeout(min(pt, self.timeout.read), connect=10.0)
                 async with self._semaphore():
-                    async with httpx.AsyncClient(timeout=self.timeout, trust_env=True) as c:
+                    async with httpx.AsyncClient(timeout=tmo, trust_env=True) as c:
                         r = await c.post(url, headers=headers, json=body)
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
                 # a slow or dropped answer used to escape as a bare 'ReadTimeout: ' with no retry and no model switch
                 kind = "timeout" if isinstance(e, httpx.TimeoutException) else "network error"
                 if attempt >= min(retries, 1):
-                    raise RuntimeError(f"LLM {kind} ({type(e).__name__}) after {self.timeout.read:.0f}s "
+                    raise RuntimeError(f"LLM {kind} ({type(e).__name__}) after {tmo.read:.0f}s "
                                        f"on model {body.get('model') or '?'}") from e
                 log.warning("LLM %s (%s), retry %d", kind, type(e).__name__, attempt + 1)
                 await asyncio.sleep(2)
