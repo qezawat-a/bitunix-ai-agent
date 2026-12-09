@@ -31,3 +31,24 @@ def test_promise_detector():
     assert _promises_action("The user is asking about position. Let me check")
     assert _promises_action("بله، شروع می‌کنم. مرحله ۱: تایید خودکار")
     assert not _promises_action("Balance 1.31 USDT, flat, no signal.")
+
+
+def test_probe_uses_short_timeout(monkeypatch):
+    import httpx
+    from bitunix_agent.agent import llm as L
+    monkeypatch.setenv("LLM_TIMEOUT", "600")
+    seen = []
+    real = httpx.AsyncClient
+
+    class C(real):
+        def __init__(self, *a, **k):
+            seen.append(k.get("timeout"))
+            k.pop("trust_env", None)
+            super().__init__(*a, transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"choices": [
+                {"message": {"content": None, "tool_calls": [{"id": "1", "type": "function",
+                 "function": {"name": "ping", "arguments": "{}"}}]}}]})), **k)
+    monkeypatch.setattr(L.httpx, "AsyncClient", C)
+    c = L.LLM("custom", "k", "auto", "https://x.test/v1")
+    c._probing = True
+    asyncio.run(c._post("https://x.test/v1/chat/completions", {}, {"model": "m"}))
+    assert seen[-1].read == 25.0
