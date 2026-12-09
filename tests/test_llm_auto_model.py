@@ -75,12 +75,14 @@ def test_fixed_model_unchanged():
     assert not l.auto and l.model == "agnes-3.0-flash"
 
 
-def test_router_auto_used_when_accepted(monkeypatch):
+def test_router_auto_used_when_listed_models_fail(monkeypatch):
+    # the router's own "auto" is the fallback now (it once routed to an embedding model)
     def h(req):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": [{"id": "x"}]})
         import json
-        return _ok(json.loads(req.content)["model"])
+        m = json.loads(req.content)["model"]
+        return _ok(m) if m == "auto" else httpx.Response(404, json={"error": {"code": "model_not_found"}})
     _patch(monkeypatch, h)
     l = LLM("custom", "k", "auto", "https://x.test/v1")
     asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
@@ -118,3 +120,21 @@ def test_probe_never_waits_on_5xx(monkeypatch):
     asyncio.run(l.chat("s", [{"role": "user", "content": "q"}], []))
     assert l.model == "good" and time.time() - t < 3
     assert calls.count("dead") == 1 and calls.count("auto") == 1
+
+
+def _tool_ok(model):
+    return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]}}]})
+
+
+def test_auto_prefers_a_tool_calling_model(monkeypatch):
+    def h(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "talker"}, {"id": "doer"}]})
+        import json
+        m = json.loads(req.content)["model"]
+        return _tool_ok(m) if m == "doer" else _ok(m)
+    _patch(monkeypatch, h)
+    l = LLM("custom", "k", "auto", "https://x.test/v1")
+    asyncio.run(l.pick_model())
+    assert l.model == "doer"

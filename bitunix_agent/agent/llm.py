@@ -159,20 +159,28 @@ class LLM:
         # routers with their own smart routing (NovaRoute etc.) accept model="auto": try it first, then the list
         now = time.time()
         ids = [i for i in self._ordered(listed + ["auto"]) if self._bad_until.get(i, 0) <= now]
-        if "auto" in ids and not any(p.strip() for p in os.getenv("LLM_MODEL_PREFER", "").split(",")):
-            ids = ["auto"] + [i for i in ids if i != "auto"]
+        # the router's own "auto" goes LAST: it re-routes every call (once even to an embedding model),
+        # so a model that passed the probe may not be the one answering the next call
+        if "auto" in ids:
+            ids = [i for i in ids if i != "auto"] + ["auto"]
         if not ids:
             raise RuntimeError("LLM auto model: the endpoint lists no usable chat model for this key"
                                + " (every listed model failed in the last few minutes)")
         probe_tool = [{"type": "function", "function": {"name": "ping", "description": "ping",
                                                         "parameters": {"type": "object", "properties": {}}}}]
-        last = ""
+        last, text_only = "", []
         for mid in ids[:int(float(os.getenv("LLM_AUTO_MAX_TRIES", "15") or 15))]:
             try:
                 self._probing = True
-                await self.client.chat.completions.create(model=mid, messages=[{"role": "user", "content": "ok"}],
-                                                          tools=probe_tool, max_tokens=5)
+                r = await self.client.chat.completions.create(
+                    model=mid, messages=[{"role": "user", "content": "Call the ping tool now. Do not answer with text."}],
+                    tools=probe_tool, max_tokens=64)
                 self._probing = False
+                # the bot is useless on a model that can't call tools (it only narrates "I'll do it"): skip those
+                if not (getattr(r.choices[0].message, "tool_calls", None) if getattr(r, "choices", None) else None):
+                    text_only.append(mid)
+                    log.warning("LLM auto model: %s answered without calling the tool; trying a tool-calling model first", mid)
+                    continue
                 self.model = mid
                 log.info("LLM auto model -> %s", mid)
                 return mid
@@ -181,6 +189,10 @@ class LLM:
                 last = str(e)[:200]
                 self._mark_bad(mid)
                 log.warning("LLM auto model: %s failed (%s)", mid, last[:120])
+        if text_only:  # nothing calls tools: better a model that answers than none at all
+            self.model = text_only[0]
+            log.warning("LLM auto model -> %s (no model called the probe tool)", self.model)
+            return self.model
         raise RuntimeError(f"LLM auto model: no listed model answered. Last error: {last}")
 
     async def _openai(self, system, messages, tools):
