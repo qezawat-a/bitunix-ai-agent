@@ -23,3 +23,11 @@ def test_unmapped_provider_400_switches_model(monkeypatch):
     assert asyncio.run(c._openai("s", [], [])) == {"ok": True}
     assert calls == ["auto", "good-model"]
     assert c._bad_until.get("auto", 0) > 0
+
+
+def test_promise_detector():
+    from bitunix_agent.agent.core import _promises_action
+    assert _promises_action("فهمیدم، منتظر نمی‌مانم. بلافاصله سیستم را فعال می‌کنم")
+    assert _promises_action("The user is asking about position. Let me check")
+    assert _promises_action("بله، شروع می‌کنم. مرحله ۱: تایید خودکار")
+    assert not _promises_action("Balance 1.31 USDT, flat, no signal.")
