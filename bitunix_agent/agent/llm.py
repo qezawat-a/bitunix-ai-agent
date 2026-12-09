@@ -32,7 +32,10 @@ _SKIP = ("embed", "whisper", "tts", "audio", "speech", "transcri", "dall-e", "im
          "guard", "rerank", "orpheus", "safeguard", "ocr", "video")
 # errors that mean "this model can't serve us" (gone, not allowed, out of quota): try the next one
 _MODEL_ERRS = ("model_not_found", "not_found", "does not exist", "no active", "not supported", "invalid model",
-               "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints")
+               "unknown model", "quota", "free_tier", "insufficient", "not available", "unavailable", "no endpoints",
+               # a router's own "auto" can land on a non-chat model (e.g. an embedding model): litellm then answers
+               # HTTP 400 "Unmapped LLM provider" / BadRequestError; that model can't chat, so switch instead of failing
+               "unmapped llm provider", "badrequesterror", "embedding", "does not support chat", "not a chat model")
 
 
 class LLM:

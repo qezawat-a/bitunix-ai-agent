@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import urlparse
 import collections
 import json
 import logging
@@ -110,6 +111,8 @@ class _Conn:
                 kw = {"ping_interval": None, "close_timeout": 5, "open_timeout": 15, "max_size": 2**24}
                 if self.owner.proxy is not None:
                     kw["proxy"] = self.owner.proxy
+                elif urlparse(self.url).hostname in ("127.0.0.1", "localhost", "::1"):
+                    kw["proxy"] = None   # never send a local socket through HTTP(S)_PROXY (broke the ws tests behind a proxy)
                 async with websockets.connect(self.url, **kw) as ws:
                     self.ws = ws
                     self.connected.set()
