@@ -259,6 +259,7 @@ class Agent:
         schemas = [t.schema() for t in self.tools.values()]
         ctx = ToolContext(chat_id=chat_id, services=self.services)
         reply = ""
+        used_tools, nudges = False, 0
         for _ in range(self.settings.llm_max_tool_rounds):
             try:
                 out = await self.llm.chat(self._system(), history, schemas)
@@ -287,12 +288,23 @@ class Agent:
                     out["raw_assistant"] = {"role": "assistant", "content": "", "tool_calls": [
                         {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}}
                         for c in textual]}
+            if not out["tool_calls"] and not used_tools and nudges < 2 and _promises_action(out["content"]):
+                # weak models say "I'm activating it now / step 1..." and stop without calling any tool.
+                # Don't hand that to the user: push the model to act, and in AUTO mode try another model.
+                nudges += 1
+                log.warning("model %s promised an action without a tool call; nudging (%d)", getattr(self.llm, "model", "?"), nudges)
+                if getattr(self.llm, "auto", False) and nudges == 2:
+                    self.llm._mark_bad(self.llm.model)
+                    self.llm.model = ""
+                history.append({"role": "user", "content": _ACT_NOW})
+                continue
             msg = out["raw_assistant"]
             history.append(msg)
             save(msg)
             if not out["tool_calls"]:
                 reply = out["content"]
                 break
+            used_tools = True
             if on_progress:
                 try:
                     await on_progress(", ".join(c["name"] for c in out["tool_calls"]))
@@ -385,6 +397,18 @@ _TC_PATTERNS = [
     re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S),
     re.compile(r"```(?:json|tool_call)?\s*(\{\s*\"name\"\s*:.*?\})\s*```", re.S),
 ]
+
+
+_ACT_NOW = ("(system) You described what you will do but called no tool. Do not narrate or explain your reasoning. "
+            "Call the needed tools now and do it, then reply with the result only.")
+_PROMISE_RE = re.compile(
+    r"(\blet me\b|\bi will\b|\bi'll\b|\bi am going to\b|\bstarting now\b|\bstep 1\b|the user is asking|"
+    r"شروع می|انجام می|فعال می|بررسی می|چک می|باز می|اجرا می|مرحله ?[۱1]|الان می|بلافاصله)", re.I)
+
+
+def _promises_action(content: str | None) -> bool:
+    """A reply that only announces an action ('I'll activate it now', 'step 1: ...') instead of doing it."""
+    return bool(content) and bool(_PROMISE_RE.search(content))
 
 
 def _textual_tool_calls(content: str | None) -> list[dict]:
