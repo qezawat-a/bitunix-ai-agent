@@ -1,10 +1,13 @@
 # Pure-Python only, so it installs on Termux/Android without Rust or a C compiler.
-httpx>=0.27
 websockets>=13
 starlette>=0.37
 uvicorn>=0.29
-python-telegram-bot>=21
 socksio>=1.0
 python-dotenv>=1.0
 tzdata
 pg8000>=1.30
+python-telegram-bot==21.6
+aiohttp==3.10.11
+httpx==0.28.1
+cryptography==43.0.1
+asyncpg==0.30.0
