@@ -34,7 +34,13 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -r requirements-dev.txt
       - name: Offline regression tests and coverage
-        run: python -m pytest -m "not live and not postgres" --cov --cov-report=term-missing
+        # --cov-config is required: the coding-tools test runs pytest in a temp
+        # directory, and pytest-cov hands that subprocess the coverage config it
+        # finds. Without an explicit config the subprocess cannot locate
+        # pyproject.toml from its own working directory, so it records
+        # statement-only coverage and the final combine() aborts with
+        # "Can't combine statement coverage data with branch data".
+        run: python -m pytest -m "not live and not postgres" --cov --cov-config=pyproject.toml --cov-report=term-missing
 
   quality:
     name: Quality checks
