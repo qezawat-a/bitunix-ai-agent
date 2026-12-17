@@ -3,12 +3,15 @@
 python -m bitunix_agent                 # every interface that has credentials in .env (Telegram, Slack, HTTP API)
 python -m bitunix_agent --cli           # chat in the terminal
 python -m bitunix_agent --check         # verify keys, signature, permissions and market data, then exit
+python -m bitunix_agent --finance       # finance dashboard in the terminal (no LLM needed)
+python -m bitunix_agent --finance --report csv --period 2026-02
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import logging
+import os
 import signal
 
 from .agent.core import Agent
@@ -93,6 +96,11 @@ async def main():
     p.add_argument("--cli", action="store_true")
     p.add_argument("--check", action="store_true")
     p.add_argument("--log", default="INFO")
+    p.add_argument("--finance", action="store_true", help="print the finance dashboard and exit (no LLM or exchange keys needed)")
+    p.add_argument("--report", default="all", choices=["all", "budgets", "summary", "transactions", "trend", "forecast", "csv"],
+                   help="with --finance: all=dashboard, csv=dump transactions, else a JSON report")
+    p.add_argument("--period", default=None,
+                   help="month (default), last_month, quarter, year, ytd, all, YYYY-MM, YYYY-Q1, 30d ...")
     a = p.parse_args()
     logging.basicConfig(level=a.log, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # httpx logs every request URL at INFO, and Telegram's URL contains the bot token. Keep tokens out of logs.
@@ -104,6 +112,17 @@ async def main():
     from .extensions.store import apply_overrides
     if apply_overrides():
         settings = Settings()
+    if a.finance:
+        # Pure local read: no Agent, no network, no API keys.
+        from .finance.cli import dashboard, report
+        from .finance.ledger import FinanceStore
+        store = FinanceStore(os.getenv("FINANCE_DB_PATH") or settings.db_path)
+        try:
+            print(report(store, a.report, a.period) if a.report != "all" else dashboard(store, a.period))
+        except ValueError as e:
+            print(f"bad --period/--report: {e}")
+            raise SystemExit(2)
+        return
     agent = Agent(settings)
     try:
         if a.check:

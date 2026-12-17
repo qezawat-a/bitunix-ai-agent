@@ -188,6 +188,61 @@ def build_app(agent) -> Starlette:
         finally:
             clients.discard(ws)
 
+    # ---------------- finance endpoints (ledger, budgets, forecasts) ----------------
+    def _fin():
+        return agent.finance
+
+    async def finance_overview(req):
+        from ..finance.analysis import insights, scorecard
+        f = _fin()
+        return {"scorecard": scorecard(f), "budgets": f.budget_status(req.query_params.get("month")),
+                "insights": insights(f), "cash": f.cash_position(),
+                "net_worth": {k: v for k, v in f.net_worth().items() if k != "accounts"},
+                "unbudgeted": f.unbudgeted_spend(req.query_params.get("month"))}
+
+    async def finance_summary(req):
+        return _fin().summary(req.query_params.get("period", "month"), req.query_params.get("start"),
+                              req.query_params.get("end"))
+
+    async def finance_trend(req):
+        from ..finance.analysis import trend
+        return trend(_fin(), int(req.query_params.get("months", 12)))
+
+    async def finance_forecast(req):
+        from ..finance.analysis import forecast, runway
+        f = _fin()
+        return {"forecast": forecast(f, int(req.query_params.get("months", 3))), "runway": runway(f)}
+
+    async def finance_transactions(req):
+        return _fin().list_transactions(period=req.query_params.get("period"), start=req.query_params.get("start"),
+                                        end=req.query_params.get("end"), category=req.query_params.get("category"),
+                                        account=req.query_params.get("account"), direction=req.query_params.get("direction"),
+                                        q=req.query_params.get("q"), limit=int(req.query_params.get("limit", 50)))
+
+    async def finance_add_transaction(req):
+        b = await _body(req)
+        try:
+            return {"ok": True, "transaction": _fin().add_transaction(actor="api", **b)}
+        except Exception as e:
+            return {"ok": False, "error": type(e).__name__, "detail": str(e)}
+
+    async def finance_budgets(req):
+        return {"budgets": _fin().budget_status(req.query_params.get("month"))}
+
+    async def finance_set_budget(req):
+        b = await _body(req)
+        try:
+            return {"ok": True, "budget": _fin().set_budget(b.get("category"), b.get("limit"),
+                                                             rollover=bool(b.get("rollover")), actor="api")}
+        except Exception as e:
+            return {"ok": False, "error": type(e).__name__, "detail": str(e)}
+
+    async def finance_categories(req):
+        f = _fin()
+        return {"accounts": [{"id": a["id"], "name": a["name"], "type": a["type"],
+                              "balance": f.account_balance(a["id"])["balance"]} for a in f.account_list()],
+                "budgets": [b["category"] for b in f.budgets()]}
+
     routes = [
         Route("/", health),
         Route("/health", health),
@@ -203,6 +258,15 @@ def build_app(agent) -> Starlette:
         Route("/v1/alerts", guarded(alerts)),
         Route("/v1/tasks", guarded(tasks)),
         Route("/v1/journal", guarded(journal)),
+        Route("/v1/finance/overview", guarded(finance_overview)),
+        Route("/v1/finance/summary", guarded(finance_summary)),
+        Route("/v1/finance/trend", guarded(finance_trend)),
+        Route("/v1/finance/forecast", guarded(finance_forecast)),
+        Route("/v1/finance/transactions", guarded(finance_transactions)),
+        Route("/v1/finance/transactions", guarded(finance_add_transaction), methods=["POST"]),
+        Route("/v1/finance/budgets", guarded(finance_budgets)),
+        Route("/v1/finance/budgets", guarded(finance_set_budget), methods=["POST"]),
+        Route("/v1/finance/categories", guarded(finance_categories)),
         WebSocketRoute("/v1/stream", stream),
     ]
     return Starlette(routes=routes)

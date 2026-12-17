@@ -99,7 +99,9 @@ def safe_eval(expr: str) -> float:
 
 
 # ---------------------------------------------------------------------- registry
-def build_tools() -> dict[str, Tool]:
+def build_tools(finance_store: Any = None) -> dict[str, Tool]:
+    """Build the tool registry. `finance_store` is an optional FinanceStore instance (the Agent
+    passes its own so every chat shares one ledger). Without it a store is opened at the DB path."""
     tools: dict[str, Tool] = {}
 
     def add(name, desc, params, mutating=False):
@@ -478,6 +480,17 @@ def build_tools() -> dict[str, Tool]:
         return {"utc_ms": int(time.time() * 1000), "utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
                 "clock_offset_ms": ctx.services.rest.clock_offset_ms}
 
+    # ---------------- 3) finance: ledger, budgets, forecasts (see bitunix_agent/finance/)
+    # Registered here so one tool list reaches both sides of the agent: trading and the books.
+    try:
+        from ..finance.tools import build_finance_tools
+        import os as _os
+        db_path = _os.getenv("FINANCE_DB_PATH") or _os.getenv("DB_PATH", "data/agent.db")
+        tools.update(build_finance_tools(finance_store=finance_store, db_path=db_path))
+    except Exception as e:  # finance must never take the trading agent down
+        import logging
+        logging.getLogger("bitunix.tools").warning("finance tools unavailable: %s", e)
+
     return tools
 
 
@@ -490,6 +503,8 @@ class ToolExecutor:
     def needs_confirmation(self, tool: Tool, args: dict) -> bool:
         if not tool.mutating or self.s.rest.dry_run:
             return False
+        if tool.name.startswith("finance_") or tool.name in ("add_transaction", "add_transactions_bulk"):
+            return False   # local bookkeeping, not an exchange order: reversible via finance_edit/reverse_transaction
         mode = self.s.settings.confirm_trades
         if mode == "never":
             return False

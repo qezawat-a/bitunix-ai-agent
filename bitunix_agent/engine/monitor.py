@@ -28,7 +28,8 @@ class Monitor:
 
     def start(self):
         self._tasks = [asyncio.create_task(self._alerts_loop()), asyncio.create_task(self._trailing_loop()),
-                       asyncio.create_task(self._tasks_loop()), asyncio.create_task(self._guard_loop())]
+                       asyncio.create_task(self._tasks_loop()), asyncio.create_task(self._guard_loop()),
+                       asyncio.create_task(self._finance_loop())]
         if self.engine.ws and self.engine.ws._private:
             self._tasks.append(asyncio.create_task(self._events_loop()))
 
@@ -198,6 +199,21 @@ class Monitor:
             except Exception:
                 log.exception("tasks loop")
             await asyncio.sleep(5)
+
+    # ---------------------------------------------------------------- finance: recurring items
+    async def _finance_loop(self):
+        """Once an hour, book recurring income/expenses that have come due (rent, salary...)."""
+        while True:
+            try:
+                fin = getattr(self.engine, "finance", None)
+                if fin is not None:
+                    posted = fin.post_recurring()
+                    if posted:
+                        await self._broadcast(f"💼 Posted {len(posted)} recurring finance item(s): "
+                                              + ", ".join(f"{t['description']} {t['amount']:.2f}" for t in posted))
+            except Exception:
+                log.exception("finance loop")
+            await asyncio.sleep(3600)
 
     # ---------------------------------------------------------------- live account events
     async def _events_loop(self):

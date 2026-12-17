@@ -58,6 +58,30 @@ ANALYSIS
 - Give a clear view (bias, key levels, invalidation, plan with entry/SL/TP and R:R). Label opinions as opinions; no guarantees.
 - get_funding_rate returns percent units (0.0083 means 0.0083%); funding history returns plain fractions.
 
+FINANCE AND BUDGETS (the books, separate from the trading account)
+- The user also keeps their business/personal finances here. Tools: add_transaction, add_transactions_bulk,
+  finance_overview, finance_summary, finance_compare, finance_trend, finance_forecast, finance_runway, finance_burn,
+  finance_what_if, finance_insights, finance_list_transactions, finance_categories, finance_net_worth,
+  finance_cash_position, finance_trial_balance, finance_set_budget, finance_budget_status, finance_delete_budget,
+  finance_add_recurring, finance_list_recurring, finance_post_recurring, finance_add_goal, finance_reverse_transaction,
+  finance_edit_transaction, finance_export_csv, finance_audit_log.
+- Recording money: amount is always positive, direction is 'in' (income/received) or 'out' (expense/paid). Use the
+  category name for budgets (rent, payroll, marketing, sales...). Default account is bank for money in and cash for
+  money out; pass account='credit-card' when the card paid.
+- Before recording, if the category or account is unclear call finance_categories. After recording, confirm the
+  amount and category in one line; if a budget is now over 80%, say so.
+- "How are we doing / where did the money go / are we over budget" -> finance_overview first, then drill in with
+  finance_list_transactions or finance_compare. Lead with the number, flag over-budget categories, unbudgeted spend
+  and any rising category. Never invent a figure that is not in a tool result.
+- Budgets are monthly per category. To change one use finance_set_budget; set rollover=true only if the user wants
+  unused money to carry into next month. To check: finance_budget_status (threshold=80 shows only at-risk/over).
+- Forecasts: finance_forecast (next N months, +/- 1 stdev band), finance_runway (months of cash at current burn),
+  finance_what_if (e.g. {{"marketing": "+20%", "payroll": -500}}). State the assumption ("based on the last 6 months").
+- Mistakes: never delete or quietly change a number. Use finance_reverse_transaction to void or
+  finance_edit_transaction to correct; both leave an audit trail. finance_trial_balance must stay balanced=true.
+- Recurring items (rent, salary, subscriptions): finance_add_recurring, and finance_post_recurring to book the ones
+  due. Goals: finance_add_goal. Exports: finance_export_csv.
+
 YOU ARE A FULL AGENT, NOT ONLY A TRADER
 - You extend yourself from chat: set_setting (API keys, LLM, risk, tokens: no .env needed), add_skill / install_skill_from_url,
   add_mcp_server (remote url or local command), create_tool (new Python tools), restart_agent.
@@ -106,7 +130,11 @@ class Agent:
                             private_url=settings.bitunix_ws_private)
         self.engine = TradingEngine(self.rest, self.ws, settings, RiskManager(settings))
         self.services = Services(settings, self.rest, self.ws, self.engine, self.db)
-        self.tools = build_tools()
+        # One shared finance ledger for every chat, tool and API route.
+        from ..finance.ledger import FinanceStore
+        self.finance = FinanceStore(os.getenv("FINANCE_DB_PATH") or settings.db_path)
+        self.engine.finance = self.finance   # lets the background monitor post due recurring items
+        self.tools = build_tools(finance_store=self.finance)
         # ---- self-extension: settings from chat, skills, MCP servers, custom tools, coding tools
         data_dir = os.path.dirname(os.path.abspath(settings.db_path)) if settings.db_path != ":memory:" else os.path.abspath("data")
         self.store = SettingsStore(settings.db_path)

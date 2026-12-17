@@ -24,6 +24,7 @@ cp .env.example .env                                    # fill in keys
 pytest                                                  # 183 tests, offline + live public API
 python -m bitunix_agent --check                         # verifies keys, signature, permissions
 python -m bitunix_agent --cli                           # chat in the terminal
+python -m bitunix_agent --finance                       # finance dashboard (no LLM, no keys)
 python -m bitunix_agent                                 # Telegram + Slack + HTTP API together
 ```
 
@@ -45,6 +46,63 @@ Docker: `docker compose up -d --build`
 - `alert me if ETH mark drops below 3000` · `every hour check my positions and report`
 - `what's my win rate this month?` · `show the raw history of TP/SL orders`
 - Persian works too: `یک لانگ بیت‌کوین با ۵۰ دلار و لوریج ۱۰ باز کن`
+
+## Finance & budgets
+
+The same agent also keeps the books. A complete double-entry ledger, monthly budgets, cash-flow analysis and a
+plain-language dashboard live in `bitunix_agent/finance/`, shared by chat, the HTTP API and the terminal.
+
+```bash
+python -m bitunix_agent --finance                       # this month's dashboard
+python -m bitunix_agent --finance --period 2026-02      # a specific month (or quarter, year, ytd, last_month, all)
+python -m bitunix_agent --finance --report csv --period 2026-02   # dump transactions as CSV
+python -m bitunix_agent --finance --report forecast     # what the next months look like
+```
+
+Say in chat (Telegram/Slack/CLI), or call the tool directly:
+
+| You say | It does |
+|---|---|
+| `record 1200 rent paid by bank` | double-entry transaction, category `rent`, account `bank` |
+| `invoice paid: 5000 into sales` | income entry |
+| `set marketing budget to 300 a month` | monthly budget, warns at 80 % and when over |
+| `how are we doing this month?` | income, expenses, net, savings rate, budget status |
+| `what did we spend on software in February?` | filtered list with a total |
+| `forecast the next 3 months` | average of recent months with a ±1σ band and runway |
+| `what if marketing goes up 20%?` | scenario: new net and savings rate |
+| `are we over budget?` / `where did the money go?` | budget status and unbudgeted spend |
+| `oops, that 350 was 250` | `finance_edit_transaction` reverses the old entry and posts the corrected one |
+| `export transactions to CSV` | CSV for the period |
+
+**How the ledger stays honest**
+- Every transaction is a balanced journal entry in `fin_transactions` + `fin_lines` (assets/expenses debit-normal,
+  liabilities/income credit-normal; credit cards show as negative). `finance_trial_balance` proves debits = credits.
+- Corrections never edit history: `finance_reverse_transaction` voids the original and posts an opposite entry,
+  `finance_edit_transaction` does reverse + re-post. Every write lands in `fin_audit`.
+- Amounts are integers in minor units (`Decimal`/cents), never floats; 1,250.505 rounds half-up exactly once.
+- Categories map onto the seeded chart of accounts (`cash`, `bank`, `savings`, `credit-card`, `loan`, `receivable`,
+  `payable`, income/expense accounts) — you can still use any category name; it gets an account on first use.
+- Budgets are monthly per category: `on track`, `at risk` at ≥ 80 % used, `over budget` at ≥ 100 % (nothing left).
+  `rollover=true` carries last month's unspent amount (capped at one month's limit) into this month.
+- Recurring items (rent, salary) are posted when due by `finance_post_recurring`; the background monitor also does it
+  hourly and announces what it posted. Add with `finance_add_recurring`.
+
+**HTTP API** (bearer `API_TOKEN`): `GET /v1/finance/overview`, `/summary?period=`, `/trend`, `/forecast`,
+`/transactions?period=&category=&account=&direction=&q=`, `/budgets?month=`, `/categories`;
+`POST /v1/finance/transactions`, `POST /v1/finance/budgets`.
+
+**Tool names** (also visible in `GET /v1/tools`): `add_transaction`, `add_transactions_bulk`,
+`finance_list_transactions`, `finance_reverse_transaction`, `finance_edit_transaction`, `finance_summary`,
+`finance_compare`, `finance_trend`, `finance_forecast`, `finance_runway`, `finance_burn`, `finance_what_if`,
+`finance_insights`, `finance_trial_balance`, `finance_net_worth`, `finance_cash_position`, `finance_set_budget`,
+`finance_delete_budget`, `finance_budget_status`, `finance_add_recurring`, `finance_list_recurring`,
+`finance_post_recurring`, `finance_add_goal`, `finance_export_csv`, `finance_audit_log`, `finance_overview`,
+`finance_categories`.
+
+**Assumptions**: one currency per deployment (no FX), cash-basis (no accruals), monthly budgets only, forecasts are
+averages of recent active months with a ±1 standard-deviation band (not a prediction — it says so in the reply),
+`based_on_months` tells you how much history it had. The ledger lives in the same SQLite/Postgres database as the
+agent (`DB_PATH`/`DATABASE_URL`); set `FINANCE_DB_PATH` to keep it in a separate file.
 
 ## How it thinks
 
@@ -119,6 +177,8 @@ bitunix_agent/
   agent/      core.py · tools.py · llm.py
   interfaces/ telegram_bot.py · slack_bot.py · http_api.py
   storage/    db.py
+  finance/    ledger.py (double-entry ledger, budgets, recurring, goals, audit) · analysis.py (compare, trend, forecast, runway, what-if, insights)
+              money.py · tools.py (agent tools) · cli.py (dashboard/report)
 docs_snapshot/  official pages as text + parsed tables
 tools/          fetch_docs.py · gen_spec.py · gen_parameters_md.py
 tests/          spec-vs-docs, signing, every endpoint request, validation, engine, agent loop, LLM adapters, HTTP API, live public
