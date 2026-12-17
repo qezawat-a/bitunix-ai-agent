@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testing Tool Selection &amp; Evaluation — Bitunix AI Agent</title>
+<style>
+  :root{
+    --bg:#ffffff; --fg:#1a1d24; --muted:#5b6472; --line:#e3e7ee; --soft:#f6f8fb;
+    --accent:#1f5eff; --accent-soft:#eef3ff; --good:#0f7b45; --good-bg:#e8f6ee;
+    --warn:#9a5b00; --warn-bg:#fff5e0; --bad:#a3231c; --bad-bg:#fdecea;
+    --code:#f3f5f9;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#12151c; --fg:#e6e9ef; --muted:#9aa4b5; --line:#28303d; --soft:#171b24;
+           --accent:#6f9bff; --accent-soft:#1c2740; --good:#5ed39a; --good-bg:#12291f;
+           --warn:#f0b357; --warn-bg:#2c2313; --bad:#ff8a80; --bad-bg:#2e1917; --code:#1b212c; }
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.62 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif}
+  .wrap{max-width:1080px;margin:0 auto;padding:40px 28px 80px}
+  h1{font-size:30px;line-height:1.2;margin:0 0 6px;letter-spacing:-.02em}
+  h2{font-size:21px;margin:44px 0 12px;letter-spacing:-.01em;padding-bottom:6px;border-bottom:1px solid var(--line)}
+  h3{font-size:16px;margin:24px 0 8px}
+  h4{font-size:14px;margin:16px 0 6px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+  p{margin:8px 0}
+  .sub{color:var(--muted);font-size:14px;margin-bottom:22px}
+  .meta{display:flex;flex-wrap:wrap;gap:8px 22px;font-size:13px;color:var(--muted);margin:14px 0 0}
+  .meta b{color:var(--fg);font-weight:600}
+  .callout{border:1px solid var(--line);border-left:4px solid var(--accent);background:var(--soft);border-radius:8px;padding:14px 16px;margin:16px 0}
+  .callout.good{border-left-color:var(--good)}
+  .callout.warn{border-left-color:var(--warn)}
+  .callout.bad{border-left-color:var(--bad)}
+  .callout p:first-child{margin-top:0}.callout p:last-child{margin-bottom:0}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin:12px 0 18px}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{background:var(--soft);font-weight:600;font-size:12.5px;letter-spacing:.01em}
+  tr:last-child td{border-bottom:none}
+  .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .tag{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;padding:2px 7px;border-radius:999px}
+  .tag.p0{background:var(--bad-bg);color:var(--bad)}
+  .tag.p1{background:var(--warn-bg);color:var(--warn)}
+  .tag.p2{background:var(--accent-soft);color:var(--accent)}
+  .tag.ok{background:var(--good-bg);color:var(--good)}
+  code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:12.5px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  pre{background:var(--code);padding:12px 14px;border-radius:8px;overflow:auto;font-size:12.5px;line-height:1.5}
+  ul,ol{margin:8px 0;padding-left:22px}
+  li{margin:4px 0}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0}
+  .card{border:1px solid var(--line);border-radius:10px;padding:14px 16px;background:var(--soft)}
+  .card .k{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+  .card .v{font-size:26px;font-weight:700;margin:4px 0 2px;font-variant-numeric:tabular-nums}
+  .card .d{font-size:12.5px;color:var(--muted)}
+  .bar{height:8px;border-radius:4px;background:var(--line);overflow:hidden;min-width:80px}
+  .bar>i{display:block;height:100%;background:var(--accent)}
+  .small{font-size:12.5px;color:var(--muted)}
+  .foot{margin-top:48px;padding-top:14px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted)}
+  .toc{font-size:13.5px;columns:2;column-gap:32px}
+  .toc a{color:var(--fg);text-decoration:none}
+  .toc a:hover{color:var(--accent)}
+  .pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;font-weight:600;background:var(--accent-soft);color:var(--accent)}
+  @media print{ .wrap{max-width:none;padding:0} h2{break-after:avoid} table{break-inside:auto} tr{break-inside:avoid} }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Testing Tool Selection &amp; Evaluation</h1>
+<div class="sub">For <b>github.com/qezawat-a/bitunix-ai-agent</b> — an AI trading agent over the Bitunix futures API (Python, asyncio, LLM tool loop, 131 agent tools).</div>
+
+<div class="meta">
+  <span><b>Prepared by:</b> Tool Evaluator (Morgan)</span>
+  <span><b>Date:</b> 2026-12-17</span>
+  <span><b>Repository snapshot:</b> main @ <code>0a9d8f1</code></span>
+  <span><b>Confidence:</b> Medium-High</span>
+</div>
+
+<div class="callout">
+<p><b>How this evaluation was done.</b> The repository was cloned and run locally. Every number in this report is measured, not assumed: the full suite was executed (200 tests collected), line coverage was computed, dependency vulnerabilities were audited, lint and complexity were profiled, and the repository's own architecture documents (<code>ARCHITECTURE.md</code>, <code>ROADMAP.md</code>, <code>ADR/</code>) were read to align the tool selection with the team's stated 30-week plan. Vendor claims were cross-checked against the code and against public pricing where cost matters.</p>
+</div>
+
+<h2 id="toc">Contents</h2>
+<div class="toc">
+  <a href="#summary">1. Executive summary</a><br>
+  <a href="#baseline">2. What we are evaluating (baseline evidence)</a><br>
+  <a href="#criteria">3. Evaluation criteria &amp; weights</a><br>
+  <a href="#matrix">4. Tool comparison matrix</a><br>
+  <a href="#shortlist">5. Shortlist — category by category</a><br>
+  <a href="#rejected">6. Evaluated and not recommended</a><br>
+  <a href="#financial">7. Financial analysis (TCO / ROI)</a><br>
+  <a href="#risk">8. Risk assessment</a><br>
+  <a href="#rollout">9. Implementation strategy</a><br>
+  <a href="#kpis">10. Success metrics &amp; next review</a>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="summary">1. Executive summary</h2>
+
+<div class="grid">
+  <div class="card"><div class="k">Tests (offline)</div><div class="v">198</div><div class="d">passing, 7.2 s; 2 live tests pass too</div></div>
+  <div class="card"><div class="k">Line coverage</div><div class="v">70.5%</div><div class="d">3,960 / 5,614 statements</div></div>
+  <div class="card"><div class="k">CI runs tests?</div><div class="v">No</div><div class="d">workflow only builds a Docker image</div></div>
+  <div class="card"><div class="k">Proposed 3-yr TCO</div><div class="v">$0–$1.6k</div><div class="d">OSS-first; optional Sentry ~$130/mo</div></div>
+</div>
+
+<p><b>Recommendation.</b> Adopt a <b>thin, mostly-free, Python-native stack</b> that closes the two real gaps the evidence exposes: <b>(a)</b> nothing runs the tests in CI, and <b>(b)</b> the tests that exist do not exercise the riskiest paths (order path, WS reconnect, monitor loops, 24 HTTP routes, 96 of 131 tools). Do <b>not</b> buy a platform. The highest-value spend is ~$0 — the repository already has an excellent foundation (a doc-drift test suite, an in-memory exchange fake, 198 fast offline tests); the missing pieces are glue and discipline, not software licences.</p>
+
+<table>
+<tr><th>Decision</th><th>Tool</th><th>Why now</th><th>Cost</th></tr>
+<tr><td><span class="tag p0">Adopt — week 1</span></td><td><b>GitHub Actions test job</b> (pytest + coverage + ruff + pip-audit)</td><td>CI builds an image but never runs <code>pytest</code>. A red suite can merge today.</td><td class="num">$0</td></tr>
+<tr><td><span class="tag p0">Adopt — week 1</span></td><td><b>Ruff</b> (lint) + <b>pip-audit</b> + <b>Dependabot</b></td><td>Ruff already found 4 real defects and 19 functions over complexity 10; audit is clean today but nothing keeps it clean.</td><td class="num">$0</td></tr>
+<tr><td><span class="tag p0">Adopt — week 1</span></td><td><b>pytest-cov</b> with a ratchet (fail under 70%, then +2%/month)</td><td>Coverage is 70.5% overall but 36.8% in <code>interfaces/</code> and 51.7% in <code>exchange/ws.py</code>.</td><td class="num">$0</td></tr>
+<tr><td><span class="tag p1">Adopt — month 1</span></td><td><b>Hypothesis</b> (property-based) on money &amp; signing</td><td><code>to_cents</code>, rounding, signing, validation are pure functions — the ideal target, and money bugs are the expensive ones.</td><td class="num">$0</td></tr>
+<tr><td><span class="tag p1">Adopt — month 1</span></td><td><b>import-linter</b> in CI</td><td><code>ARCHITECTURE.md</code> Phase 0 explicitly asks for it; it makes the modular-monolith boundary mechanical.</td><td class="num">$0</td></tr>
+<tr><td><span class="tag p1">Adopt — month 1</span></td><td><b>mypy</b> (incremental, start with <code>engine/</code> + <code>finance/money.py</code>)</td><td>Hot paths are already type-hinted; no checker exists.</td><td class="num">$0</td></tr>
+<tr><td><span class="tag p2">Pilot — month 2–3</span></td><td><b>mutmut</b> nightly on <code>engine/risk.py</code>, <code>finance/money.py</code>, <code>exchange/signing.py</code></td><td>Coverage says lines ran; mutation says assertions bite. Pilot only — it needs a runner shim in this repo.</td><td class="num">~$50/yr CI</td></tr>
+<tr><td><span class="tag p2">Pilot — month 2–3</span></td><td><b>Schemathesis</b> against the 24-route HTTP API (after an OpenAPI spec is written)</td><td>API surface is 71% covered by 2 tests; fuzzing finds auth/validation holes.</td><td class="num">$0</td></tr>
+<tr><td><span class="tag p2">Pilot — month 3–4</span></td><td><b>Semgrep OSS</b> with 6 custom rules for the LLM/exec trust boundary</td><td>The repo has <code>create_subprocess_shell</code>, <code>os.environ</code> secrets and model-chosen tool calls in one process — the top risk in its own architecture doc.</td><td class="num">$0</td></tr>
+<tr><td><span class="tag p2">Later — Phase 5</span></td><td><b>OpenTelemetry</b> + <b>Locust</b></td><td><code>ARCHITECTURE.md</code> §6.4 and P5-1/P5-3 name both; not needed until multi-replica work starts.</td><td class="num">$0</td></tr>
+<tr><td><span class="tag p1">Optional buy</span></td><td><b>Sentry</b> (Team)</td><td>Only paid item recommended; 5 devs ≈ $130/mo. Defer until a hosted deployment exists.</td><td class="num">~$1.6k/yr</td></tr>
+</table>
+
+<p class="small"><b>Bottom line on value:</b> the recommended stack costs about <b>$50/year</b> in CI minutes plus optional Sentry. Against an estimated 4–6 engineer team (the plan's own assumption), that is well under 0.1% of engineering payroll and buys the two controls (CI gate + regression depth on the order path) that the architecture document itself treats as release blockers.</p>
+
+<!-- ============================================================ -->
+<h2 id="baseline">2. What we are evaluating — baseline evidence</h2>
+
+<p>Tool selection only makes sense against the codebase it will serve. These are the measured facts that drive the scoring.</p>
+
+<h3>2.1 Shape of the system</h3>
+<table>
+<tr><th>Dimension</th><th>Measured</th><th>Source</th></tr>
+<tr><td>Language / runtime</td><td>Python ≥3.10, asyncio, pure-Python deps (Termux/Android is a supported profile)</td><td><code>pyproject.toml</code>, <code>requirements.txt</code></td></tr>
+<tr><td>Source size</td><td>10,388 LOC across 43 modules; 2,287 LOC of that is generated exchange spec</td><td><code>wc -l</code></td></tr>
+<tr><td>Agent tools</td><td>131 tools (36 <code>api_*</code>, 26 finance, 69 other)</td><td>runtime introspection</td></tr>
+<tr><td>HTTP API</td><td>24 routes (22 HTTP + 1 WS + health)</td><td><code>interfaces/http_api.py</code></td></tr>
+<tr><td>Tests</td><td>200 collected: 198 offline (7.2 s) + 2 live (2.3 s); 21 test modules</td><td>pytest run</td></tr>
+<tr><td>Test code</td><td>2,161 LOC, 116 test functions, 45 async</td><td><code>wc -l</code>, grep</td></tr>
+<tr><td>CI</td><td>1 workflow: <code>docker build</code> only — <b>no test, lint, or audit step</b></td><td><code>.github/workflows/docker-image.yml</code></td></tr>
+<tr><td>Repo age / activity</td><td>Created 2026-11-27; 26 commits in 21 days; 1 primary author</td><td>GitHub API, <code>git log</code></td></tr>
+<tr><td>License</td><td><b>None declared</b> (no LICENSE file) — a procurement flag</td><td>GitHub API</td></tr>
+</table>
+
+<h3>2.2 Coverage by package (measured, <code>coverage.py</code>, offline suite)</h3>
+<table>
+<tr><th>Package</th><th class="num">Covered / Stmts</th><th class="num">%</th><th></th><th>Read</th></tr>
+<tr><td><code>finance</code></td><td class="num">840 / 1,013</td><td class="num">82.9%</td><td><div class="bar"><i style="width:83%"></i></div></td><td>Strong — double-entry ledger is the best-tested area</td></tr>
+<tr><td><code>extensions</code></td><td class="num">556 / 731</td><td class="num">76.1%</td><td><div class="bar"><i style="width:76%"></i></div></td><td>MCP, skills, custom tools</td></tr>
+<tr><td><code>agent</code></td><td class="num">722 / 963</td><td class="num">75.0%</td><td><div class="bar"><i style="width:75%"></i></div></td><td>LLM loop; <code>tools.py</code> 65%</td></tr>
+<tr><td><code>exchange</code></td><td class="num">818 / 1,092</td><td class="num">74.9%</td><td><div class="bar"><i style="width:75%"></i></div></td><td><b>ws.py only 51.7%</b> — reconnect/login paths untested</td></tr>
+<tr><td><code>engine</code></td><td class="num">614 / 915</td><td class="num">67.1%</td><td><div class="bar"><i style="width:67%"></i></div></td><td><b>monitor.py 45.4%</b> — 5 background loops</td></tr>
+<tr><td><code>storage</code></td><td class="num">175 / 298</td><td class="num">58.7%</td><td><div class="bar"><i style="width:59%"></i></div></td><td>Postgres backend largely unexercised</td></tr>
+<tr><td><code>interfaces</code></td><td class="num">144 / 391</td><td class="num">36.8%</td><td><div class="bar"><i style="width:37%"></i></div></td><td><b>telegram_bot.py 0%</b>, slack 30%</td></tr>
+<tr><td><code>root</code> (main, config)</td><td class="num">91 / 211</td><td class="num">43.1%</td><td><div class="bar"><i style="width:43%"></i></div></td><td><code>__main__.py</code> 0%</td></tr>
+<tr><td><b>Total</b></td><td class="num"><b>3,960 / 5,614</b></td><td class="num"><b>70.5%</b></td><td><div class="bar"><i style="width:70.5%"></i></div></td><td></td></tr>
+</table>
+
+<h3>2.3 Quality signals that justify specific tools</h3>
+<ul>
+<li><b>Ruff (F,E9)</b> found 4 real defects: unused imports in <code>tests/test_guard_and_llm_retry.py</code>, <code>test_llm_adapters.py</code>, <code>test_spec_vs_docs.py</code> and an unused variable in <code>test_engine_and_agent.py</code>. <b>19 functions exceed cyclomatic complexity 10</b>, including <code>build_tools</code> (70), <code>build_app</code> (50), <code>_check_rules</code> (27), <code>period_for</code> (24), <code>_apply</code> (23).</li>
+<li><b>pip-audit</b> on <code>requirements.txt</code>: <b>0 known vulnerabilities</b>. The ambient environment shows 3 Starlette advisories (fixed in 1.1.0+; repo pins ≥0.37) — a reason to add continuous auditing rather than a one-off check.</li>
+<li><b>Dependency pinning is weak:</b> 8 requirements use only <code>&gt;=</code> lower bounds, no hashes; Dockerfile installs from <code>requirements.txt</code>, not <code>uv.lock</code>; base image is <code>python:3.12-slim</code> (unpinned); only <code>actions/checkout@v4</code> is pinned by tag.</li>
+<li><b>Test isolation gap:</b> 2 of 2 HTTP tests cover ~12 of 24 routes; <code>telegram_bot.py</code> and <code>__main__.py</code> have 0% coverage; only <b>35 of 131 tools</b> are referenced by tests.</li>
+<li><b>Determinism:</b> the suite is stable — two consecutive runs gave identical 198 passed in 7.20 s / 7.19 s. A few tests rely on wall-clock sleeps (<code>asyncio.sleep(0.05)</code>) and one asserts elapsed time &lt; 3 s — acceptable today, a flake risk at scale.</li>
+<li><b>Strong existing assets to preserve:</b> <code>tests/test_spec_vs_docs.py</code> enforces exact set equality of params, types, enums and response fields against the official docs snapshot; <code>tests/fake_exchange.py</code> is an in-memory Bitunix fake used via <code>httpx.MockTransport</code>; signing is verified against the official example.</li>
+</ul>
+
+<div class="callout warn">
+<p><b>Key finding:</b> the repository's test foundation is genuinely good, but it is <b>not enforced</b> (CI never runs it) and it is <b>concentrated where the risk is lowest</b> (ledger and request building) rather than where money can be lost (order path, monitor loops, WS reconnect, HTTP auth). The tool selection below targets exactly those two gaps.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="criteria">3. Evaluation criteria &amp; weights</h2>
+
+<p>Weights reflect this project's stated drivers (<code>ARCHITECTURE.md</code> §3: safety of money, untrusted LLM output, reviewability, operability with a small team, cost) and the fact that a small team cannot absorb heavy platforms.</p>
+
+<table>
+<tr><th>#</th><th>Criterion</th><th class="num">Weight</th><th>What a 10 means here</th></tr>
+<tr><td>1</td><td><b>Fit to this codebase</b></td><td class="num">30%</td><td>Directly tests the risky paths (order path, signing, money math, async loops, LLM tool loop) with minimal adaptation; Python-native; no new runtime.</td></tr>
+<tr><td>2</td><td><b>Evidence &amp; maturity</b></td><td class="num">20%</td><td>Widely adopted, actively maintained, verifiable locally today; not a beta.</td></tr>
+<tr><td>3</td><td><b>Integration effort</b></td><td class="num">15%</td><td>Works with the existing pytest suite and GitHub Actions in &lt;1 day; no service to run.</td></tr>
+<tr><td>4</td><td><b>Security</b></td><td class="num">15%</td><td>Helps close the trust boundary (LLM-authored code, secrets in env, shell tools) and does not add supply-chain risk.</td></tr>
+<tr><td>5</td><td><b>Cost</b></td><td class="num">10%</td><td>Free or near-free at a 5-engineer scale; predictable.</td></tr>
+<tr><td>6</td><td><b>Operability</b></td><td class="num">10%</td><td>Low maintenance, clear failures, good docs, fits a 4–6 person team.</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="matrix">4. Tool comparison matrix</h2>
+
+<p>Scores are 1–10 per criterion; the weighted score uses the weights above. A score of 9+ means "adopt without further evaluation".</p>
+
+<table>
+<tr><th>Tool</th><th class="num">Fit<br>30%</th><th class="num">Evid.<br>20%</th><th class="num">Integr.<br>15%</th><th class="num">Sec.<br>15%</th><th class="num">Cost<br>10%</th><th class="num">Ops<br>10%</th><th class="num">Weighted</th><th>Verdict</th></tr>
+<tr><td><b>pytest-asyncio</b></td><td class="num">10</td><td class="num">9</td><td class="num">10</td><td class="num">9</td><td class="num">10</td><td class="num">9</td><td class="num"><b>9.55</b></td><td><span class="tag ok">Baseline</span></td></tr>
+<tr><td><b>Dependabot</b></td><td class="num">9</td><td class="num">10</td><td class="num">10</td><td class="num">9</td><td class="num">10</td><td class="num">10</td><td class="num"><b>9.55</b></td><td><span class="tag p0">Adopt</span></td></tr>
+<tr><td><b>pip-audit</b></td><td class="num">9</td><td class="num">9</td><td class="num">10</td><td class="num">10</td><td class="num">10</td><td class="num">10</td><td class="num"><b>9.50</b></td><td><span class="tag p0">Adopt</span></td></tr>
+<tr><td><b>pytest-cov / coverage.py</b></td><td class="num">9</td><td class="num">9</td><td class="num">10</td><td class="num">9</td><td class="num">10</td><td class="num">9</td><td class="num"><b>9.25</b></td><td><span class="tag p0">Adopt</span></td></tr>
+<tr><td><b>Ruff</b></td><td class="num">8</td><td class="num">10</td><td class="num">10</td><td class="num">8</td><td class="num">10</td><td class="num">10</td><td class="num"><b>9.10</b></td><td><span class="tag p0">Adopt</span></td></tr>
+<tr><td><b>pytest-xdist</b></td><td class="num">8</td><td class="num">9</td><td class="num">10</td><td class="num">9</td><td class="num">10</td><td class="num">9</td><td class="num"><b>8.95</b></td><td><span class="tag p2">Defer</span></td></tr>
+<tr><td><b>Hypothesis</b></td><td class="num">9</td><td class="num">9</td><td class="num">8</td><td class="num">9</td><td class="num">10</td><td class="num">8</td><td class="num"><b>8.85</b></td><td><span class="tag p1">Adopt</span></td></tr>
+<tr><td><b>mypy</b></td><td class="num">8</td><td class="num">10</td><td class="num">8</td><td class="num">8</td><td class="num">10</td><td class="num">9</td><td class="num"><b>8.70</b></td><td><span class="tag p1">Adopt</span></td></tr>
+<tr><td><b>Sentry</b></td><td class="num">8</td><td class="num">10</td><td class="num">9</td><td class="num">8</td><td class="num">5</td><td class="num">10</td><td class="num"><b>8.45</b></td><td><span class="tag p1">Optional buy</span></td></tr>
+<tr><td><b>Semgrep OSS</b></td><td class="num">8</td><td class="num">8</td><td class="num">8</td><td class="num">9</td><td class="num">10</td><td class="num">8</td><td class="num"><b>8.35</b></td><td><span class="tag p2">Pilot</span></td></tr>
+<tr><td><b>OpenTelemetry</b></td><td class="num">9</td><td class="num">9</td><td class="num">7</td><td class="num">8</td><td class="num">9</td><td class="num">7</td><td class="num"><b>8.35</b></td><td><span class="tag p2">Later</span></td></tr>
+<tr><td><b>import-linter</b></td><td class="num">9</td><td class="num">7</td><td class="num">7</td><td class="num">8</td><td class="num">10</td><td class="num">8</td><td class="num"><b>8.15</b></td><td><span class="tag p1">Adopt</span></td></tr>
+<tr><td><b>mutmut</b></td><td class="num">9</td><td class="num">7</td><td class="num">6</td><td class="num">8</td><td class="num">9</td><td class="num">6</td><td class="num"><b>7.70</b></td><td><span class="tag p2">Pilot</span></td></tr>
+<tr><td><b>Bandit</b></td><td class="num">6</td><td class="num">7</td><td class="num">9</td><td class="num">7</td><td class="num">10</td><td class="num">9</td><td class="num"><b>7.50</b></td><td>Not recommended</td></tr>
+<tr><td><b>Locust</b></td><td class="num">7</td><td class="num">8</td><td class="num">6</td><td class="num">8</td><td class="num">9</td><td class="num">7</td><td class="num"><b>7.40</b></td><td><span class="tag p2">Later</span></td></tr>
+<tr><td><b>k6</b></td><td class="num">6</td><td class="num">9</td><td class="num">5</td><td class="num">8</td><td class="num">8</td><td class="num">7</td><td class="num"><b>7.05</b></td><td>Not recommended</td></tr>
+<tr><td><b>Schemathesis</b></td><td class="num">6</td><td class="num">8</td><td class="num">5</td><td class="num">8</td><td class="num">8</td><td class="num">7</td><td class="num"><b>6.85</b></td><td><span class="tag p2">Pilot (after spec)</span></td></tr>
+<tr><td><b>testcontainers</b></td><td class="num">6</td><td class="num">8</td><td class="num">5</td><td class="num">8</td><td class="num">8</td><td class="num">6</td><td class="num"><b>6.75</b></td><td>Defer</td></tr>
+</table>
+
+<p class="small">Category leaders: <b>test runner</b> pytest-asyncio · <b>coverage</b> pytest-cov · <b>mutation</b> mutmut · <b>property testing</b> Hypothesis · <b>lint</b> Ruff · <b>types</b> mypy · <b>architecture</b> import-linter · <b>dependencies</b> pip-audit + Dependabot · <b>app security</b> Semgrep OSS · <b>API fuzzing</b> Schemathesis · <b>load</b> Locust · <b>observability</b> OpenTelemetry + Sentry.</p>
+
+<!-- ============================================================ -->
+<h2 id="shortlist">5. Shortlist — category by category</h2>
+
+<h3>5.1 CI test gate — GitHub Actions test job <span class="tag p0">Week 1</span></h3>
+<p><b>Evidence.</b> The only workflow is <code>Docker Image CI</code>: <code>docker build . --file Dockerfile</code>. Nothing runs <code>pytest</code>. The README says "pytest # 183 tests" but the suite now collects 200 — the claim drifted, which is exactly what an automated job prevents.</p>
+<pre>jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check bitunix_agent tests --select F,E9
+      - run: pip-audit -r requirements.txt
+      - run: coverage run -m pytest -m "not live" &amp;&amp; coverage report --fail-under=70
+      - run: pytest -m live   # separate job, allowed to fail (public API)</pre>
+<p><b>Why it wins.</b> Zero cost, zero new concepts; turns an existing 7-second suite into a merge gate. Put the <code>live</code> job behind <code>continue-on-error: true</code> so Bitunix outages don't block merges (the 2 live tests passed in 2.3 s from this sandbox).</p>
+
+<h3>5.2 Lint — Ruff <span class="tag p0">Week 1</span></h3>
+<p><b>Evidence.</b> One run found 4 genuine defects and 19 over-complex functions. It replaces flake8 + isort + pyupgrade in one binary and is already fast enough to run on every push. The repository previously had a <code>pylint.yml</code> workflow that was deleted (<code>git log</code>); Ruff is the modern replacement and needs no config to start.</p>
+<p><b>Recommended config.</b> <code>select = ["F","E9","B","SIM","C90"]</code>; set <code>max-complexity = 15</code> initially and lower it by 1 per month toward 10. Do <b>not</b> enable the full <code>E</code>/<code>W</code> style set — it would produce noise on a 10k-LOC codebase and stall adoption.</p>
+
+<h3>5.3 Coverage — pytest-cov with a ratchet <span class="tag p0">Week 1</span></h3>
+<p><b>Evidence.</b> Measured 70.5% overall. The distribution matters more than the number: <code>interfaces/</code> 36.8%, <code>exchange/ws.py</code> 51.7%, <code>engine/monitor.py</code> 45.4%, <code>telegram_bot.py</code> 0%. A flat threshold would let those stay low forever, so use a <b>per-package floor</b> in addition to the global one:</p>
+<table>
+<tr><th>Gate</th><th class="num">Now</th><th class="num">Month 1 target</th><th class="num">Month 3 target</th></tr>
+<tr><td>Global</td><td class="num">70.5%</td><td class="num">72%</td><td class="num">78%</td></tr>
+<tr><td><code>exchange/ws.py</code></td><td class="num">51.7%</td><td class="num">60%</td><td class="num">75%</td></tr>
+<tr><td><code>engine/monitor.py</code></td><td class="num">45.4%</td><td class="num">55%</td><td class="num">70%</td></tr>
+<tr><td><code>interfaces/</code></td><td class="num">36.8%</td><td class="num">45%</td><td class="num">60%</td></tr>
+<tr><td><code>engine/trading.py</code> (order path)</td><td class="num">69.5%</td><td class="num">75%</td><td class="num">85%</td></tr>
+</table>
+<p class="small">Use <code>coverage run -m pytest</code> directly (the sandbox's pytest plugin autoload was broken by an unrelated <code>pylama</code> entry point, and <code>coverage run</code> sidesteps that class of environment problem entirely).</p>
+
+<h3>5.4 Property-based testing — Hypothesis <span class="tag p1">Month 1</span></h3>
+<p><b>Evidence.</b> The highest-consequence pure functions are ideal for property tests: <code>finance/money.py</code> (<code>to_cents</code>, <code>from_cents</code>, <code>parse_date</code>, <code>period_for</code> — already 79–95% covered by example tests), <code>exchange/signing.py</code> (87%), <code>exchange/validation.py</code> (83%). Example tests check the cases the author thought of; Hypothesis checks the ones they didn't — e.g. that <code>to_cents</code> never raises on arbitrary decimal strings, or that signing is stable under key reordering.</p>
+<pre>from hypothesis import given, strategies as st
+@given(st.decimals(min_value="0", max_value="1e9", places=2))
+def test_to_cents_roundtrips(d):
+    assert from_cents(to_cents(d)) == d.quantize(Decimal("0.01"))</pre>
+<p><b>Effort:</b> ~1 day for 10–15 properties. <b>Cost:</b> $0. <b>Risk:</b> low — property tests run in-process and add ~1–2 s to the suite.</p>
+
+<h3>5.5 Architecture boundary — import-linter <span class="tag p1">Month 1</span></h3>
+<p><b>Evidence.</b> <code>ARCHITECTURE.md</code> Phase 0 (P0-2) says: "Import-linter rules in CI (interfaces ↛ infrastructure, domain ↛ infrastructure, extensions not importable by core) — build fails on a deliberate violation." Today only <code>__main__.py</code> imports <code>interfaces</code>, so the codebase is close to compliant and the rules will pass immediately. The tool installs cleanly (v2.18 tested here).</p>
+<p><b>Suggested first contract:</b> forbid <code>bitunix_agent.engine</code> and <code>bitunix_agent.agent</code> from importing <code>bitunix_agent.interfaces</code>; forbid <code>bitunix_agent.exchange</code> from importing <code>bitunix_agent.storage</code>. This makes the "modular monolith" real before the multi-tenancy work in Phase 2 starts moving files.</p>
+
+<h3>5.6 Static types — mypy <span class="tag p1">Month 1</span></h3>
+<p><b>Evidence.</b> No type-checker config exists anywhere (<code>pyproject.toml</code> has only <code>[project]</code>). Yet the hot paths are already annotated: <code>engine/risk.py</code> (<code>qty: Decimal</code>, <code>stop_loss: Decimal | None</code>), <code>finance/money.py</code> (<code>def to_cents(amount) -&gt; int</code>). Start with <code>--follow-imports=silent</code> on <code>engine/</code>, <code>finance/money.py</code>, <code>exchange/signing.py</code>, <code>exchange/validation.py</code>; do not attempt the whole codebase in month 1 (the dynamic <code>build_tools</code> registry and <code>SimpleNamespace</code> LLM adapters will fight it).</p>
+
+<h3>5.7 Mutation testing — mutmut <span class="tag p2">Pilot, month 2–3</span></h3>
+<p><b>Evidence and honest caveat.</b> mutmut (v3.10) is the only Python mutation tool that installs and runs cleanly here. A pilot on <code>engine/risk.py</code> mutated 43 files in 33 s before the stats step failed because the sandbox's pytest plugin autoload hits a broken <code>pylama</code> entry point — the same issue that required <code>PYTEST_DISABLE_PLUGIN_AUTOLOAD=1</code> for the normal suite. In a clean venv created from <code>requirements-dev.txt</code> this does not occur. <b>Run the pilot in a clean venv before committing to it.</b></p>
+<p><b>Why it's still worth a pilot:</b> the suite is broad but shallow in places — 2 tests cover 24 HTTP routes, 35 of 131 tools are referenced. Mutation score on <code>risk.py</code>, <code>money.py</code>, <code>signing.py</code> tells you whether the assertions actually bite. Target: ≥70% mutation score on those three modules, run nightly (not per-PR — too slow).</p>
+
+<h3>5.8 Application security — Semgrep OSS <span class="tag p2">Pilot, month 3–4</span></h3>
+<p><b>Evidence.</b> The architecture document calls the extension/exec surface "the highest-severity risk in the current design" (C5): <code>create_tool</code> writes and imports Python; <code>run_shell</code>/<code>git_*</code> call <code>asyncio.create_subprocess_shell</code>; <code>os.environ</code> holds <code>BITUNIX_SECRET_KEY</code> and <code>LLM_API_KEY</code>; the model chooses the calls. Six custom rules catch regressions mechanically:</p>
+<ul>
+<li><code>subprocess</code> with <code>shell=True</code> outside <code>extensions/agent_tools.py</code></li>
+<li><code>os.environ</code> / <code>os.getenv</code> of a <code>*_SECRET*</code>, <code>*_KEY*</code>, <code>*_TOKEN*</code> variable outside <code>config.py</code></li>
+<li><code>eval</code> / <code>exec</code> / <code>importlib</code> of a non-literal path</li>
+<li>bare <code>except:</code> in <code>agent/</code> and <code>exchange/</code></li>
+<li><code>httpx</code> calls to a URL built from a tool argument (SSRF via <code>raw_request</code>)</li>
+<li>new <code>@add(</code> tool without <code>mutating=</code> classification</li>
+</ul>
+<p><b>Why Semgrep over Bandit:</b> Bandit's rule set is generic Python; Semgrep lets you encode <i>this</i> repo's trust boundary in ~20 lines of YAML and run it in the same CI job. Both are free; Semgrep scores higher on fit (8 vs 6).</p>
+
+<h3>5.9 API fuzzing — Schemathesis <span class="tag p2">Pilot, after an OpenAPI spec exists</span></h3>
+<p><b>Evidence.</b> 24 routes, 2 tests, 12 call sites. The HTTP API is bearer-token protected and can invoke any tool (<code>POST /v1/tools/{name}</code>) — including <code>run_shell</code>. Schemathesis derives test cases from an OpenAPI schema; the repo has no OpenAPI spec today, so the real prerequisite is writing one (FastAPI-style auto-generation is not available because the app uses Starlette directly). <b>Do this only after the auth/scope work in Phase 0</b>, otherwise fuzzing will mostly rediscover that one token can do everything.</p>
+
+<h3>5.10 Supply chain — pip-audit + Dependabot <span class="tag p0">Week 1</span></h3>
+<p><b>Evidence.</b> <code>pip-audit -r requirements.txt</code> → "No known vulnerabilities found" today. But 8 unpinned lower bounds, no hashes, <code>uv.lock</code> unused by the Dockerfile, unpinned base image, and a deleted pylint workflow show the repo has no dependency hygiene. Dependabot is free on GitHub and covers pip + Docker + Actions in one config; pip-audit in CI catches what Dependabot hasn't opened a PR for yet.</p>
+
+<h3>5.11 Load testing — Locust <span class="tag p2">Phase 5</span></h3>
+<p><b>Evidence.</b> <code>ARCHITECTURE.md</code> P5-3 requires a load test at "10× year-1 order rate and 500 concurrent turns". No load test exists. Locust is Python (same language as the team, can import the app's models), self-hosted and free; k6 is stronger as a tool but adds a JavaScript runtime and a second config language for a pure-Python team. <b>Defer until the multi-replica topology exists</b> — load-testing a single-process prototype measures nothing useful.</p>
+
+<h3>5.12 Observability — OpenTelemetry + optional Sentry <span class="tag p2">Phase 5 / optional</span></h3>
+<p><b>Evidence.</b> <code>ARCHITECTURE.md</code> §6.4 and P5-1 name OpenTelemetry with <code>trace_id</code> propagated into the journal row, plus RED metrics and four page-worthy alerts. Nothing is instrumented today (no metrics endpoint, no tracing library in <code>requirements.txt</code>). Sentry is the only paid recommendation: best-in-class error tracking for a Python asyncio service, Team plan ≈ $26/dev/month → ~$130/month for 5 devs. <b>Defer Sentry until there is a hosted deployment</b>; until then, structured logs + the SQLite journal already provide an audit trail.</p>
+
+<!-- ============================================================ -->
+<h2 id="rejected">6. Evaluated and not recommended (for now)</h2>
+<table>
+<tr><th>Tool</th><th>Why considered</th><th>Why not (now)</th></tr>
+<tr><td><b>Bandit</b></td><td>Python-native security lint, zero config</td><td>Subsumed by Semgrep OSS with repo-specific rules; running both duplicates findings. Revisit if Semgrep proves noisy.</td></tr>
+<tr><td><b>k6</b></td><td>Best-in-class load testing, strong scripting</td><td>Adds a JavaScript runtime and a second language; Locust is Python and sufficient for the Phase 5 target.</td></tr>
+<tr><td><b>testcontainers</b></td><td>Real Postgres in tests</td><td>The Postgres path (<code>pg8000</code>) is real but lightly used; CI has no Docker service today. Revisit with Phase 2 migrations (Alembic).</td></tr>
+<tr><td><b>Snyk</b></td><td>All-in-one SCA/SAST</td><td>Free tier covers 5 devs but adds a vendor account and a second scanner alongside pip-audit + Semgrep. No unique capability needed at this size.</td></tr>
+<tr><td><b>pytest-xdist</b></td><td>Parallel test execution</td><td>198 tests run in 7.2 s. Only useful once mutation/API tests grow; revisit then. (Scored 8.95 — keep in the back pocket.)</td></tr>
+<tr><td><b>SonarQube / CodeClimate</b></td><td>Quality dashboards</td><td>Heavy platform for a 4–6 person team; Ruff + coverage ratchet deliver 80% of the value at 0% of the ops burden.</td></tr>
+<tr><td><b>Great Expectations / pandera</b></td><td>Data validation</td><td>No data pipeline in this repo — the "data" is exchange responses already pinned by the doc-drift test.</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="financial">7. Financial analysis</h2>
+
+<h3>7.1 Total cost of ownership (3 years, 5-engineer team)</h3>
+<table>
+<tr><th>Cost line</th><th class="num">Year 1</th><th class="num">Year 2</th><th class="num">Year 3</th><th class="num">3-yr total</th><th>Basis</th></tr>
+<tr><td>GitHub Actions overage (mutation nightly + extra jobs)</td><td class="num">$49</td><td class="num">$49</td><td class="num">$49</td><td class="num">$147</td><td>~510 min/mo over the 2,000 free minutes, $0.008/min Linux 2-core</td></tr>
+<tr><td>All OSS tools (Ruff, coverage, Hypothesis, mypy, import-linter, pip-audit, Semgrep OSS, Schemathesis, Locust, OTel)</td><td class="num">$0</td><td class="num">$0</td><td class="num">$0</td><td class="num">$0</td><td>Self-hosted / permissive licences</td></tr>
+<tr><td>Dependabot</td><td class="num">$0</td><td class="num">$0</td><td class="num">$0</td><td class="num">$0</td><td>Free on GitHub</td></tr>
+<tr><td><b>Recommended core stack</b></td><td class="num"><b>$49</b></td><td class="num"><b>$49</b></td><td class="num"><b>$49</b></td><td class="num"><b>$147</b></td><td></td></tr>
+<tr><td><i>Optional:</i> Sentry Team (5 devs @ ~$26)</td><td class="num">$1,560</td><td class="num">$1,560</td><td class="num">$1,560</td><td class="num">$4,680</td><td>Only once a hosted deployment exists</td></tr>
+<tr><td><i>Optional:</i> Semgrep AppSec Platform (5 devs @ ~$30)</td><td class="num">$1,800</td><td class="num">$1,800</td><td class="num">$1,800</td><td class="num">$5,400</td><td>OSS engine is sufficient; platform adds triage UI</td></tr>
+<tr><td><b>All-in with both optional buys</b></td><td class="num"><b>$3,409</b></td><td class="num"><b>$3,409</b></td><td class="num"><b>$3,409</b></td><td class="num"><b>$10,227</b></td><td></td></tr>
+</table>
+
+<p class="small">Assumptions: private repository on GitHub Free (2,000 Actions minutes/month included; overage $0.008/min for Linux 2-core runners per GitHub's published pricing). Public repositories get free Actions minutes — in which case the entire core stack is <b>$0</b>. Sentry and Semgrep list prices vary by plan and seat; figures are order-of-magnitude for budgeting, not quotes.</p>
+
+<h3>7.2 Implementation effort (one-time)</h3>
+<table>
+<tr><th>Work item</th><th>Effort</th><th>Owner</th><th>When</th></tr>
+<tr><td>CI test job + coverage ratchet + ruff + pip-audit + Dependabot config</td><td>1 day</td><td>Platform</td><td>Week 1</td></tr>
+<tr><td>Fix 4 Ruff findings; set complexity baseline</td><td>0.5 day</td><td>Platform</td><td>Week 1</td></tr>
+<tr><td>Hypothesis properties for money/signing/validation (10–15)</td><td>1 day</td><td>Trading pair</td><td>Month 1</td></tr>
+<tr><td>import-linter contracts (2 rules) + fix any violations</td><td>0.5 day</td><td>Platform</td><td>Month 1</td></tr>
+<tr><td>mypy on <code>engine/</code> + <code>money.py</code> (incremental)</td><td>1 day</td><td>Trading pair</td><td>Month 1</td></tr>
+<tr><td>mutmut nightly pilot on 3 modules; triage survivors</td><td>2 days</td><td>Trading pair</td><td>Month 2–3</td></tr>
+<tr><td>Semgrep custom rules (6) + CI wiring</td><td>1 day</td><td>Platform</td><td>Month 3–4</td></tr>
+<tr><td>OpenAPI spec for the 24 routes (prerequisite for Schemathesis)</td><td>2 days</td><td>Platform</td><td>Month 4–6</td></tr>
+<tr><td><b>Total</b></td><td><b>~9 days</b></td><td></td><td></td></tr>
+</table>
+
+<h3>7.3 ROI</h3>
+<p>The dominant return is risk avoidance, not time saved. The repository is a live trading agent: a regression in <code>engine/trading.py</code> (order path, 69.5% covered) or <code>engine/monitor.py</code> (trailing stops, 45.4% covered) can place a wrong order or silently stop a trailing stop. The team's own architecture document states that a lost or duplicated order "is unacceptable" (driver D1) and treats the untrusted-code path as a release blocker. Against that, the core stack costs $49/year and ~9 engineer-days — well under 0.1% of a 5-engineer payroll. <b>Break-even is effectively immediate if it prevents one incident</b>; even a single avoided bad deploy justifies the spend many times over.</p>
+<p>Secondary return: developer time. Today a contributor can merge code that fails <code>pytest</code> because CI never runs it; each such escape costs a later debugging cycle. The gate converts a 7-second local check into an enforced one.</p>
+
+<!-- ============================================================ -->
+<h2 id="risk">8. Risk assessment</h2>
+<table>
+<tr><th>Risk</th><th>Likelihood</th><th>Impact</th><th>Mitigation</th></tr>
+<tr><td><b>CI gate blocks active development</b> — the suite is green locally but the first CI run may expose environment differences (pytest plugin autoload, Python version, network).</td><td>Medium</td><td>Medium</td><td>Start with the test job in "report only" mode for one week; use <code>PYTEST_DISABLE_PLUGIN_AUTOLOAD=1</code> or a clean venv; pin Python 3.12 (matches Dockerfile).</td></tr>
+<tr><td><b>mutmut instability</b> — mutation runs are slow and tooling is sensitive to runner configuration (observed here).</td><td>High (pilot)</td><td>Low</td><td>Nightly only, 3 modules only, clean venv; abandon if the pilot doesn't reach a useful score within 2 days.</td></tr>
+<tr><td><b>Coverage ratchet becomes a number game</b> — tests written to hit lines rather than assert behaviour.</td><td>Medium</td><td>Medium</td><td>Pair the ratchet with the mutation pilot and a review rule: new tests must assert on outcomes, not just execute lines.</td></tr>
+<tr><td><b>mypy on dynamic code</b> — <code>build_tools</code> registry and LLM <code>SimpleNamespace</code> adapters will produce noise.</td><td>High</td><td>Low</td><td>Scope mypy to <code>engine/</code>, <code>money.py</code>, <code>signing.py</code>, <code>validation.py</code>; use <code>--follow-imports=silent</code>; expand only when clean.</td></tr>
+<tr><td><b>Supply-chain exposure of the tools themselves</b> — adding scanners adds dependencies.</td><td>Low</td><td>Medium</td><td>All recommended tools are dev-only (not shipped in the Docker image); pin them in <code>requirements-dev.txt</code>; Dependabot watches them too.</td></tr>
+<tr><td><b>Procurement: repository has no LICENSE</b> — reuse or redistribution is legally undefined.</td><td>—</td><td>High (if reused)</td><td>Add a LICENSE file before any external contribution or distribution; flag to legal.</td></tr>
+<tr><td><b>Live tests flake on Bitunix outages</b></td><td>Medium</td><td>Low</td><td>Keep <code>-m live</code> in a separate, non-blocking job; the 198 offline tests are the gate.</td></tr>
+<tr><td><b>Single-author bus factor</b> (26 commits in 21 days, one primary author)</td><td>Medium</td><td>High</td><td>Out of scope for tooling, but CI + documented commands lower onboarding cost; consider a second reviewer for <code>engine/</code>.</td></tr>
+</table>
+
+<h3>8.1 Security evaluation of the selected tools</h3>
+<ul>
+<li><b>Data exposure:</b> all recommended tools run locally/in CI on source only; none require sending code to a third party (Semgrep OSS self-hosted, pip-audit queries the public advisory DB, Dependabot runs on GitHub). Sentry, if adopted, would receive stack traces — review before enabling on a trading system.</li>
+<li><b>Secrets:</b> no tool needs <code>BITUNIX_SECRET_KEY</code> or <code>LLM_API_KEY</code>; CI should run with no secrets configured. The <code>live</code> job uses only public endpoints (confirmed in <code>tests/test_live_public.py</code>: "no keys").</li>
+<li><b>Least privilege:</b> the CI job needs only <code>contents: read</code>; avoid <code>pull_request_target</code>.</li>
+<li><b>Current posture:</b> pip-audit found 0 vulnerabilities in the declared requirements; 3 Starlette advisories exist in the ambient environment (fixed in 1.1.0+). Adding Dependabot + pip-audit turns this from a point-in-time fact into a continuous control.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="rollout">9. Implementation strategy</h2>
+
+<h3>Phase A — Week 1: the gate (no new concepts)</h3>
+<ol>
+<li>Add <code>.github/workflows/test.yml</code>: checkout → Python 3.12 → <code>pip install -r requirements-dev.txt</code> → ruff (F,E9) → pip-audit → coverage run + report → live job (non-blocking).</li>
+<li>Add <code>.github/dependabot.yml</code> for <code>pip</code>, <code>docker</code>, <code>github-actions</code> (weekly).</li>
+<li>Fix the 4 Ruff findings; add <code>[tool.ruff]</code> with <code>max-complexity = 15</code>.</li>
+<li>Record the coverage baseline (70.5%) in the workflow as <code>--fail-under=70</code> and raise it monthly.</li>
+</ol>
+<p><b>Exit:</b> a deliberately broken test fails the build; a dependency CVE opens a Dependabot PR within a week.</p>
+
+<h3>Phase B — Month 1: depth where the money is</h3>
+<ol>
+<li>Hypothesis properties for <code>to_cents</code>/<code>from_cents</code>/<code>parse_date</code>/<code>period_for</code>, signing stability, and validation rules.</li>
+<li>import-linter contracts; wire into CI.</li>
+<li>mypy scoped to <code>engine/</code> + <code>money.py</code> + <code>signing.py</code> + <code>validation.py</code>.</li>
+<li>Write the first missing tests the coverage data points at: WS reconnect/login (<code>ws.py</code> 51.7%), monitor loops (<code>monitor.py</code> 45.4%), the remaining HTTP routes.</li>
+</ol>
+<p><b>Exit:</b> global coverage ≥72%; <code>ws.py</code> ≥60%; <code>monitor.py</code> ≥55%; import-linter passes on a deliberate violation test.</p>
+
+<h3>Phase C — Months 2–4: pilots</h3>
+<ol>
+<li><b>mutmut</b> nightly on <code>engine/risk.py</code>, <code>finance/money.py</code>, <code>exchange/signing.py</code>. Triage surviving mutants; add assertions. Decide keep/drop after 2 weeks.</li>
+<li><b>Semgrep OSS</b> with the 6 custom rules; run on PRs only for changed files.</li>
+<li>Write an OpenAPI spec for the 24 routes; then <b>Schemathesis</b> smoke run in CI.</li>
+</ol>
+<p><b>Exit:</b> mutation score ≥70% on the 3 modules (or a documented decision to drop); Semgrep catches a seeded violation; Schemathesis runs against the spec without crashing the app.</p>
+
+<h3>Phase D — Phase 5 of the architecture plan: operability</h3>
+<ol>
+<li>OpenTelemetry tracing across gateway → core → executor; <code>trace_id</code> in the journal row.</li>
+<li>Locust load test at 500 concurrent turns / 10× year-1 order rate.</li>
+<li>Evaluate Sentry once a hosted deployment exists.</li>
+</ol>
+
+<h3>9.1 Change management</h3>
+<ul>
+<li><b>Announce the gate before enabling it.</b> Give the team one week of "report-only" runs, then flip to blocking. The suite is already green (198 passed in 7.2 s), so the flip should be uneventful.</li>
+<li><b>One command locally:</b> add a <code>make test</code> / <code>scripts/test.sh</code> that mirrors CI exactly, so "works on my machine" and CI cannot diverge.</li>
+<li><b>Ownership:</b> Platform pair owns CI/coverage/lint/import-linter; Trading pair owns Hypothesis/mutation/mypy on <code>engine/</code>; Extensions pair owns Semgrep rules for the trust boundary.</li>
+<li><b>Training:</b> two 30-minute sessions — "reading a coverage report" and "writing a property test". No tool requires a certification or a dedicated admin.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="kpis">10. Success metrics &amp; next review</h2>
+<table>
+<tr><th>KPI</th><th class="num">Baseline</th><th class="num">Target (6 months)</th><th>How measured</th></tr>
+<tr><td>PRs merged with failing tests</td><td class="num">possible today</td><td class="num">0</td><td>Branch protection on <code>test</code> job</td></tr>
+<tr><td>Global line coverage</td><td class="num">70.5%</td><td class="num">78%</td><td><code>coverage report</code> in CI</td></tr>
+<tr><td>Order-path coverage (<code>engine/trading.py</code>)</td><td class="num">69.5%</td><td class="num">85%</td><td>per-module floor</td></tr>
+<tr><td>WS + monitor coverage</td><td class="num">51.7% / 45.4%</td><td class="num">75% / 70%</td><td>per-module floor</td></tr>
+<tr><td>Mutation score (3 modules)</td><td class="num">not measured</td><td class="num">≥70%</td><td>nightly mutmut report</td></tr>
+<tr><td>Known-vulnerable dependencies</td><td class="num">0 (today)</td><td class="num">0</td><td>pip-audit + Dependabot alerts</td></tr>
+<tr><td>Ruff defects (F,E9)</td><td class="num">4</td><td class="num">0</td><td>CI lint job</td></tr>
+<tr><td>Functions over complexity 15</td><td class="num">19 over 10</td><td class="num">≤5</td><td>Ruff C90</td></tr>
+</table>
+
+<div class="callout good">
+<p><b>Next review: 2027-03-17 (90 days)</b> — or earlier if any of these triggers fire: the test job fails on <code>main</code> more than once a week; the mutation pilot shows &lt;40% score on the order path (escalate to writing targeted tests before adding more tools); a hosted multi-tenant deployment is scheduled (re-open Sentry, OpenTelemetry, testcontainers); or the team grows beyond 8 engineers (re-evaluate Semgrep platform and Snyk).</p>
+</div>
+
+<div class="foot">
+<p><b>Methodology notes.</b> Repository cloned at <code>0a9d8f1</code>; tests run with <code>PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -p pytest_asyncio.plugin -m "not live"</code> (198 passed, 7.2 s) and <code>-m live</code> (2 passed, 2.3 s); coverage via <code>coverage run --source=bitunix_agent</code> (70.5%); lint via <code>ruff check --select F,E9</code> and <code>--select C90</code>; dependencies via <code>pip-audit -r requirements.txt</code>; metadata via the public GitHub API. Scoring model and weights are reproducible in the accompanying scoring notes. Prices are public list prices as of December 2026 and are estimates for budgeting, not vendor quotes.</p>
+<p><b>Confidence: Medium-High.</b> All functional findings are directly measured. Financial figures depend on plan tier and usage; mutation-tool behaviour was validated only partially because of a sandbox-specific pytest plugin issue.</p>
+</div>
+
+</div>
+</body>
+</html>
