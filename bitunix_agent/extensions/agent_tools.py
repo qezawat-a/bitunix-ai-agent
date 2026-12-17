@@ -67,23 +67,40 @@ def _git_auth_args() -> list[str]:
 
 async def sh(cmd: str | list[str], cwd: str | None = None, timeout: float | None = None, env: dict | None = None) -> dict:
     timeout = timeout or float(os.getenv("SHELL_TIMEOUT") or 300)
+    timeout = min(float(timeout), 3600.0)   # a hard cap: one call can never hold the worker forever
     cwd = cwd or workspace_dir()
     os.makedirs(cwd, exist_ok=True)
     t0 = time.time()
     if isinstance(cmd, str):
         proc = await asyncio.create_subprocess_shell(cmd, cwd=cwd, env=env or _git_env(), stdout=asyncio.subprocess.PIPE,
-                                                     stderr=asyncio.subprocess.STDOUT)
+                                                     stderr=asyncio.subprocess.STDOUT, start_new_session=True)
     else:
         proc = await asyncio.create_subprocess_exec(*cmd, cwd=cwd, env=env or _git_env(), stdout=asyncio.subprocess.PIPE,
-                                                    stderr=asyncio.subprocess.STDOUT)
+                                                    stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+
+    def kill_group():
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
         code = proc.returncode
     except asyncio.TimeoutError:
-        proc.kill()
-        out, code = b"", None
+        kill_group()
+        await proc.communicate()
         return {"exit_code": None, "timed_out": True, "seconds": round(time.time() - t0, 1),
-                "next_step": f"Command ran longer than {timeout:.0f}s. Run it in the background (append ' > log.txt 2>&1 &') or raise SHELL_TIMEOUT."}
+                "next_step": f"Command ran longer than {timeout:.0f}s; its process group was killed. Raise SHELL_TIMEOUT if it really needs longer."}
+    except asyncio.CancelledError:
+        kill_group()
+        await proc.communicate()
+        raise
+    finally:
+        # Do not let ordinary '&' descendants survive after the command returns.
+        # This is lifecycle cleanup, not a sandbox against deliberately detached code.
+        kill_group()
     text = out.decode(errors="replace")
     tok = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
     if tok:
@@ -91,10 +108,17 @@ async def sh(cmd: str | list[str], cwd: str | None = None, timeout: float | None
     return {"exit_code": code, "ok": code == 0, "output": _tail(text), "seconds": round(time.time() - t0, 1), "cwd": cwd}
 
 
+# Tools that change the machine the agent runs on (shell, Python, persisted code, MCP
+# servers, the settings that hold API keys). They are marked mutating so the confirmation
+# gate in ToolExecutor applies when DRY_RUN=false; reading files and listing things is not.
+GUARDED = {"run_shell", "run_python", "create_tool", "add_mcp_server", "write_file", "edit_file",
+           "git_commit_push", "set_setting", "restart_agent", "install_skill_from_url"}
+
+
 def register(tools: dict[str, Tool], agent) -> None:
-    def add(name, desc, params):
+    def add(name, desc, params, mutating: bool | None = None):
         def deco(fn):
-            tools[name] = Tool(name, desc, params, fn, False)
+            tools[name] = Tool(name, desc, params, fn, name in GUARDED if mutating is None else mutating)
             return fn
         return deco
 

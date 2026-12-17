@@ -16,6 +16,7 @@ POST /v1/chat/completions     OpenAI-compatible chat: any app that takes an Open
 
 Built on Starlette only (pure Python, no pydantic/Rust), so it installs on Termux/Android.
 """
+
 from __future__ import annotations
 
 import json
@@ -52,6 +53,36 @@ def _local(host: str) -> bool:
     return host in ("127.0.0.1", "::1", "localhost", "testclient")
 
 
+# Query parameters that must stay inside a sane range. Unbounded values turn a
+# read-only endpoint into a memory/CPU sink (months=1000000, limit=10**9).
+def _int_param(req: Request, name: str, default: int, lo: int, hi: int) -> int | None:
+    """Parse a bounded integer query parameter; None means 'reject with 400'."""
+    raw = req.query_params.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if v < lo or v > hi:
+        return None
+    return v
+
+
+class _BadParam(ValueError):
+    pass
+
+
+def _app_chat_id(raw: Any) -> str:
+    """Client-supplied chat label -> namespaced chat id. The client may only address its own
+    `app:` namespace: a ':' would let it spell `tg:123` or `slack:C1` and read another
+    interface's memory, alerts and tasks."""
+    label = str(raw or "android").strip()
+    if not label or len(label) > 64 or ":" in label or "/" in label or any(c.isspace() for c in label):
+        raise _BadParam("chat_id must be 1-64 chars without ':' or spaces")
+    return f"app:{label}"
+
+
 def build_app(agent) -> Starlette:
     token = agent.settings.api_token
     clients: set[WebSocket] = set()
@@ -68,10 +99,12 @@ def build_app(agent) -> Starlette:
 
     async def push(chat_id: str, text: str):
         await broadcast({"type": "notification", "chat_id": chat_id, "text": text})
+
     agent.add_notifier(push)
 
     async def on_ws_event(evt: dict):
         await broadcast({"type": "event", **evt})
+
     for ch in ("order", "position", "tpsl", "balance", "ticker", "price"):
         agent.ws.on(ch, on_ws_event)
 
@@ -81,16 +114,30 @@ def build_app(agent) -> Starlette:
                 return _json({"detail": "bad token"}, 401)
             if not token and not _local(req.client.host if req.client else ""):
                 # The API can run code (run_shell etc.), so without API_TOKEN it only answers this device.
-                return _json({"detail": "API_TOKEN is not set: remote access is off. Set it in chat: set API_TOKEN=a-long-secret"}, 401)
+                return _json(
+                    {
+                        "detail": "API_TOKEN is not set: remote access is off. Set it in chat: set API_TOKEN=a-long-secret"
+                    },
+                    401,
+                )
             try:
                 return _json(await fn(req))
-            except Exception as e:  # never a bare 500: return the reason so the app can show it
-                log.exception("api error")
-                return _json({"ok": False, "error": type(e).__name__, "detail": str(e)}, 500)
+            except _BadParam as e:
+                return _json({"ok": False, "error": "bad_request", "detail": str(e)}, 400)
+            except Exception:
+                import uuid
+
+                request_id = uuid.uuid4().hex
+                log.exception("api error request_id=%s", request_id)
+                return _json({"ok": False, "error": "internal_error", "request_id": request_id}, 500)
+
         return handler
 
     def chat_id_of(req: Request, default: str = "android") -> str:
-        return req.query_params.get("chat_id", default)
+        """Namespaced chat id for this request. Always `app:<label>`: the label comes from the
+        query string or the X-Chat-Id header and may never contain ':' (see _app_chat_id)."""
+        raw = req.query_params.get("chat_id") or req.headers.get("x-chat-id") or default
+        return _app_chat_id(raw)
 
     async def oa_models(req: Request):
         return {"object": "list", "data": [{"id": "j-rock", "object": "model", "owned_by": "j-rock"}]}
@@ -100,6 +147,7 @@ def build_app(agent) -> Starlette:
         message is passed on; the caller's system prompt and history are ignored."""
         import time
         import uuid
+
         b = await _body(req)
         msgs = b.get("messages") or []
         text = ""
@@ -110,10 +158,12 @@ def build_app(agent) -> Starlette:
                     c = " ".join(str(p.get("text", "")) for p in c if isinstance(p, dict))
                 text = str(c or "").strip()
                 break
-        cid = "app:" + str(b.get("user") or req.headers.get("x-chat-id") or "openai")
+        cid = _app_chat_id(b.get("user") or req.headers.get("x-chat-id") or "openai")
         reply = await agent.chat(cid, text) if text else ""
         return {
-            "id": "chatcmpl-" + uuid.uuid4().hex[:24], "object": "chat.completion", "created": int(time.time()),
+            "id": "chatcmpl-" + uuid.uuid4().hex[:24],
+            "object": "chat.completion",
+            "created": int(time.time()),
             "model": b.get("model") or "j-rock",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
@@ -121,15 +171,28 @@ def build_app(agent) -> Starlette:
 
     async def health(req: Request):
         from ..storage.backend import STATUS
-        db = {"backend": STATUS["backend"]} if not STATUS["error"] else {"backend": STATUS["backend"], "error": STATUS["error"]}
-        return _json({"ok": True, "dry_run": agent.rest.dry_run, "ws": agent.ws.status(), "keys": agent.settings.has_keys, "db": db})
+
+        db = (
+            {"backend": STATUS["backend"]}
+            if not STATUS["error"]
+            else {"backend": STATUS["backend"], "error": STATUS["error"]}
+        )
+        return _json(
+            {
+                "ok": True,
+                "dry_run": agent.rest.dry_run,
+                "ws": agent.ws.status(),
+                "keys": agent.settings.has_keys,
+                "db": db,
+            }
+        )
 
     async def chat(req: Request):
         b = await _body(req)
         if not b.get("message"):
-            return {"ok": False, "error": "missing_field", "detail": "send {\"chat_id\": \"android\", \"message\": \"...\"}"}
+            return {"ok": False, "error": "missing_field", "detail": 'send {"chat_id": "android", "message": "..."}'}
         cid_raw = str(b.get("chat_id") or "android")
-        cid = f"app:{cid_raw}"
+        cid = _app_chat_id(cid_raw)
         agent.db.register_chat(cid, "app", cid_raw)
         return {"chat_id": cid_raw, "reply": await agent.chat(cid, b["message"])}
 
@@ -146,41 +209,85 @@ def build_app(agent) -> Starlette:
         return [dict(t.schema(), mutating=t.mutating) for t in agent.tools.values()]
 
     async def call_tool(req):
-        ctx = ToolContext(chat_id=f"app:{chat_id_of(req)}", services=agent.services)
-        return await agent.executor.execute(req.path_params["name"], await _body(req), ctx)
+        # The HTTP path goes through the same confirmation gate as the LLM path: a direct
+        # POST /v1/tools/open_position without a ticket returns PENDING_CONFIRMATION.
+        # `_confirm: true` in the body is an explicit operator override and still requires
+        # the bearer token; it is stripped before the tool sees the args.
+        body = await _body(req)
+        confirm = body.pop("_confirm", False) is True or str(req.query_params.get("confirm", "")).lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        ctx = ToolContext(chat_id=chat_id_of(req), services=agent.services)
+        return await agent.executor.execute(req.path_params["name"], body, ctx, confirmed=confirm)
 
     async def confirm(req):
-        ctx = ToolContext(chat_id=f"app:{chat_id_of(req)}", services=agent.services)
+        ctx = ToolContext(chat_id=chat_id_of(req), services=agent.services)
         return await agent.executor.execute("confirm_action", {"confirmation_id": req.path_params["cid"]}, ctx)
 
     async def alerts(req):
-        return agent.db.alerts()
+        return agent.db.alerts(chat_id=chat_id_of(req))
 
     async def tasks(req):
-        return agent.db.tasks()
+        return agent.db.tasks(chat_id=chat_id_of(req))
 
     async def journal(req):
-        try:
-            limit = int(req.query_params.get("limit", 50))
-        except ValueError:
-            limit = 50
-        return agent.db.journal_rows(limit)
+        limit = _int_param(req, "limit", 50, 1, 500)
+        if limit is None:
+            raise _BadParam("limit must be an integer between 1 and 500")
+        return agent.db.journal_rows(limit, chat_id=chat_id_of(req))
 
     async def stream(ws: WebSocket):
-        if (token and ws.query_params.get("token", "") != token) or (not token and not _local(ws.client.host if ws.client else "")):
+        import asyncio
+        import hmac
+
+        # Browsers cannot set an Authorization header. Accept a first-message
+        # credential with a deadline, but never subscribe unauthenticated sockets.
+        # Legacy query tokens remain supported; reverse proxies must redact them.
+        header = ws.headers.get("authorization", "")
+        query_token = ws.query_params.get("token", "")
+        authenticated = False
+        if token:
+            if header:
+                authenticated = hmac.compare_digest(header, f"Bearer {token}")
+            elif query_token:
+                authenticated = hmac.compare_digest(query_token, token)
+            if (header or query_token) and not authenticated:
+                await ws.close(code=4401)
+                return
+        elif not _local(ws.client.host if ws.client else ""):
             await ws.close(code=4401)
             return
         await ws.accept()
+        if token and not authenticated:
+            try:
+                first = json.loads(await asyncio.wait_for(ws.receive_text(), timeout=5))
+            except (ValueError, asyncio.TimeoutError, WebSocketDisconnect):
+                await ws.close(code=4401)
+                return
+            if (
+                not isinstance(first, dict)
+                or first.get("type") != "auth"
+                or not isinstance(first.get("token"), str)
+                or not hmac.compare_digest(first["token"], token)
+            ):
+                await ws.close(code=4401)
+                return
         clients.add(ws)
         try:
             while True:
-                msg = await ws.receive_text()  # the app can also chat over the socket
+                msg = await ws.receive_text()
                 try:
                     data = json.loads(msg)
                 except ValueError:
                     data = {"message": msg}
                 if isinstance(data, dict) and data.get("message"):
-                    cid = f"app:{data.get('chat_id', 'android')}"
+                    try:
+                        cid = _app_chat_id(data.get("chat_id", "android"))
+                    except _BadParam as e:
+                        await ws.send_text(json.dumps({"type": "error", "error": "bad_request", "detail": str(e)}))
+                        continue
                     reply = await agent.chat(cid, data["message"])
                     await ws.send_text(json.dumps({"type": "reply", "chat_id": cid, "text": reply}))
         except WebSocketDisconnect:
@@ -194,30 +301,53 @@ def build_app(agent) -> Starlette:
 
     async def finance_overview(req):
         from ..finance.analysis import insights, scorecard
+
         f = _fin()
-        return {"scorecard": scorecard(f), "budgets": f.budget_status(req.query_params.get("month")),
-                "insights": insights(f), "cash": f.cash_position(),
-                "net_worth": {k: v for k, v in f.net_worth().items() if k != "accounts"},
-                "unbudgeted": f.unbudgeted_spend(req.query_params.get("month"))}
+        return {
+            "scorecard": scorecard(f),
+            "budgets": f.budget_status(req.query_params.get("month")),
+            "insights": insights(f),
+            "cash": f.cash_position(),
+            "net_worth": {k: v for k, v in f.net_worth().items() if k != "accounts"},
+            "unbudgeted": f.unbudgeted_spend(req.query_params.get("month")),
+        }
 
     async def finance_summary(req):
-        return _fin().summary(req.query_params.get("period", "month"), req.query_params.get("start"),
-                              req.query_params.get("end"))
+        return _fin().summary(
+            req.query_params.get("period", "month"), req.query_params.get("start"), req.query_params.get("end")
+        )
 
     async def finance_trend(req):
         from ..finance.analysis import trend
-        return trend(_fin(), int(req.query_params.get("months", 12)))
+
+        months = _int_param(req, "months", 12, 1, 60)
+        if months is None:
+            raise _BadParam("months must be an integer between 1 and 60")
+        return trend(_fin(), months)
 
     async def finance_forecast(req):
         from ..finance.analysis import forecast, runway
+
+        months = _int_param(req, "months", 3, 1, 60)
+        if months is None:
+            raise _BadParam("months must be an integer between 1 and 60")
         f = _fin()
-        return {"forecast": forecast(f, int(req.query_params.get("months", 3))), "runway": runway(f)}
+        return {"forecast": forecast(f, months), "runway": runway(f)}
 
     async def finance_transactions(req):
-        return _fin().list_transactions(period=req.query_params.get("period"), start=req.query_params.get("start"),
-                                        end=req.query_params.get("end"), category=req.query_params.get("category"),
-                                        account=req.query_params.get("account"), direction=req.query_params.get("direction"),
-                                        q=req.query_params.get("q"), limit=int(req.query_params.get("limit", 50)))
+        limit = _int_param(req, "limit", 50, 1, 500)
+        if limit is None:
+            raise _BadParam("limit must be an integer between 1 and 500")
+        return _fin().list_transactions(
+            period=req.query_params.get("period"),
+            start=req.query_params.get("start"),
+            end=req.query_params.get("end"),
+            category=req.query_params.get("category"),
+            account=req.query_params.get("account"),
+            direction=req.query_params.get("direction"),
+            q=req.query_params.get("q"),
+            limit=limit,
+        )
 
     async def finance_add_transaction(req):
         b = await _body(req)
@@ -232,16 +362,24 @@ def build_app(agent) -> Starlette:
     async def finance_set_budget(req):
         b = await _body(req)
         try:
-            return {"ok": True, "budget": _fin().set_budget(b.get("category"), b.get("limit"),
-                                                             rollover=bool(b.get("rollover")), actor="api")}
+            return {
+                "ok": True,
+                "budget": _fin().set_budget(
+                    b.get("category"), b.get("limit"), rollover=bool(b.get("rollover")), actor="api"
+                ),
+            }
         except Exception as e:
             return {"ok": False, "error": type(e).__name__, "detail": str(e)}
 
     async def finance_categories(req):
         f = _fin()
-        return {"accounts": [{"id": a["id"], "name": a["name"], "type": a["type"],
-                              "balance": f.account_balance(a["id"])["balance"]} for a in f.account_list()],
-                "budgets": [b["category"] for b in f.budgets()]}
+        return {
+            "accounts": [
+                {"id": a["id"], "name": a["name"], "type": a["type"], "balance": f.account_balance(a["id"])["balance"]}
+                for a in f.account_list()
+            ],
+            "budgets": [b["category"] for b in f.budgets()],
+        }
 
     routes = [
         Route("/", health),

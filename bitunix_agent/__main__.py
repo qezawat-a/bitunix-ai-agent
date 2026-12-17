@@ -77,7 +77,10 @@ async def serve(agent: Agent):
               "then send: set TELEGRAM_BOT_TOKEN=... (or SLACK_BOT_TOKEN / SLACK_APP_TOKEN) and restart.")
     import uvicorn
     from .interfaces.http_api import build_app
-    server = uvicorn.Server(uvicorn.Config(build_app(agent), host=settings.api_host, port=settings.api_port, log_level="info"))
+    # access_log=False: uvicorn logs the full request line, and WebSocket clients that
+    # still pass ?token= would leak the bearer token into the logs.
+    server = uvicorn.Server(uvicorn.Config(build_app(agent), host=settings.api_host, port=settings.api_port,
+                                           log_level="info", access_log=False))
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:

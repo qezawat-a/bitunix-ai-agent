@@ -82,7 +82,25 @@ class TradingEngine:
         return acct
 
     async def position_mode(self) -> str:
-        return "HEDGE"  # HEDGE mode only
+        """The account's actual position mode, as the exchange reports it.
+
+        The agent's smart tools are written for HEDGE (tradeSide OPEN/CLOSE + positionId),
+        but validation must follow the account: sending HEDGE-shaped orders to a ONE_WAY
+        account is rejected by the exchange. Falls back to "HEDGE" when the account call
+        fails or does not report a mode.
+        """
+        cached = getattr(self, "_position_mode", None)
+        if cached:
+            return cached
+        try:
+            acct = await self.rest.get_single_account(marginCoin=self.s.margin_coin)
+            mode = (acct or {}).get("positionMode")
+            if isinstance(mode, str) and mode.upper() in ("HEDGE", "ONE_WAY"):
+                self._position_mode = mode.upper()
+                return self._position_mode
+        except Exception:
+            pass
+        return "HEDGE"
 
     async def positions(self, symbol: str | None = None) -> list[dict]:
         kw = {"symbol": normalize_symbol(symbol)} if symbol else {}

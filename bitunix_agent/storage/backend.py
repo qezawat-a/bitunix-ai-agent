@@ -100,14 +100,17 @@ def _pg_params(url: str) -> dict:
          "host": u.hostname or "localhost", "port": u.port or 5432, "database": unquote((u.path or "/").lstrip("/")) or None,
          "timeout": 30, "application_name": "j-rock"}
     local = p["host"] in ("localhost", "127.0.0.1", "::1") or p["host"].endswith(".internal")
-    mode = q.get("sslmode", "disable" if local else "require")
+    mode = q.get("sslmode", "disable" if local else "verify-full")
+    if mode not in ("disable", "require", "prefer", "allow", "verify-ca", "verify-full"):
+        raise ValueError("unsupported sslmode")
     if mode != "disable":
         import ssl
+        # pg8000 negotiates PostgreSQL TLS on the actual connection. A raw TLS
+        # pre-flight is not valid for this protocol and must never trigger a
+        # silent downgrade after a network or certificate failure.
         ctx = ssl.create_default_context()
-        if mode in ("require", "prefer", "allow") and "neon.tech" not in p["host"]:
-            # libpq "require" = encrypted, certificate not checked (self-signed hosts). Neon has real certs: verify them.
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+        if mode == "verify-ca":
+            ctx.check_hostname = False  # explicit chain-only verification
         p["ssl_context"] = ctx
     return p
 

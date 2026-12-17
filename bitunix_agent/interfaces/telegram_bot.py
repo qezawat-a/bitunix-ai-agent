@@ -60,12 +60,10 @@ class TelegramInterface:
         uid = str(update.effective_user.id)
         allowed = set(self.agent.settings.telegram_allowed_users) or self.allowed
         if not allowed:
-            # No allow-list yet: the first person who talks to the bot becomes its owner (saved; no .env needed).
-            self.agent.store.set("TELEGRAM_ALLOWED_USER_IDS", uid)
-            self.agent.reload_settings("TELEGRAM_ALLOWED_USER_IDS")
-            self.allowed = {uid}
-            self._new_owner = uid
-            return True
+            # Fail closed: the bot can move money and run code, so the first stranger to message
+            # a public bot must NOT become its owner. They get their id and the exact command.
+            log.warning("blocked telegram user %s: TELEGRAM_ALLOWED_USER_IDS is empty", uid)
+            return False
         if uid not in allowed:
             log.warning("blocked telegram user %s", uid)
             return False
@@ -73,10 +71,17 @@ class TelegramInterface:
 
     async def start(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not self.ok(update):
-            await update.message.reply_text(f"Not authorized. Your id: {update.effective_user.id}")
+            await update.message.reply_text(self._denied_text(update))
             return
         self.agent.db.register_chat(f"tg:{update.effective_chat.id}", "telegram", str(update.effective_chat.id))
         await update.message.reply_text(f"{self.agent.settings.agent_name} online.\n\n{HELP}")
+
+    def _denied_text(self, update: Update) -> str:
+        uid = update.effective_user.id
+        if not (set(self.agent.settings.telegram_allowed_users) or self.allowed):
+            return (f"Not authorized yet. Your Telegram user ID is {uid}.\n"
+                    f"Ask the owner to set TELEGRAM_ALLOWED_USER_IDS={uid} in .env (or in chat: set TELEGRAM_ALLOWED_USER_IDS={uid}).")
+        return f"Not authorized. Your id: {uid}"
 
     async def show_id(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         uid = update.effective_user.id
@@ -96,6 +101,7 @@ class TelegramInterface:
 
     async def _run(self, update: Update, text: str):
         if not self.ok(update):
+            await update.message.reply_text(self._denied_text(update))
             return
         chat_id = f"tg:{update.effective_chat.id}"
         self.agent.db.register_chat(chat_id, "telegram", str(update.effective_chat.id))
@@ -104,9 +110,6 @@ class TelegramInterface:
         async def progress(_names):
             await update.effective_chat.send_action(ChatAction.TYPING)
         reply = await self.agent.chat(chat_id, text, progress)
-        if getattr(self, "_new_owner", None):
-            reply = f"You're my owner now (Telegram id {self._new_owner}). Only you can use me.\n\n" + reply
-            self._new_owner = None
         for part in chunks(reply):
             await update.message.reply_text(part)
 

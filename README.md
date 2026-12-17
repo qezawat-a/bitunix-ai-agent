@@ -210,8 +210,19 @@ Talk to it in Telegram or Slack:
 | "make a tool that ..." | writes a Python tool, loads it, tests it |
 | "review your code", "fix the bug in X", "clone github.com/me/app and fix its tests" | reads, edits, runs tests, commits and pushes |
 
-The first person who messages the bot becomes its owner (allow-list saved automatically).
+Telegram and Slack are **fail-closed**: a bot with an empty allow-list answers nobody and tells the sender their id
+and the exact `TELEGRAM_ALLOWED_USER_IDS=<id>` / `SLACK_ALLOWED_USER_IDS=<id>` line to set. Set that before you expose
+the bot; the first stranger who messages a public bot never becomes its owner.
 The HTTP API refuses remote requests until you `set API_TOKEN=...` because it can run code.
+**Treat `API_TOKEN` as a single-operator/admin credential, not a multi-user login.** All holders share the account
+and can select any `app:<label>` chat; labels are not an authorization boundary. HTTP clients cannot select
+Telegram or Slack namespaces. Live tool calls honor confirmation tickets; an authenticated operator can explicitly
+bypass a ticket with `"_confirm": true` or `?confirm=true`. Host-execution tools require tickets when live,
+but `set_setting` remains available without one and `DRY_RUN` is not a host-code sandbox.
+For WebSockets, use an Authorization header or send `{"type":"auth","token":"..."}` as the first message within
+five seconds. Legacy query tokens are deprecated: disabling app access logs does not redact reverse-proxy logs.
+PostgreSQL TLS verifies certificates by default, including `sslmode=require`; invalid certificates fail closed.
+Shell timeouts terminate the command's ordinary process group, but deliberately detached code needs OS-level isolation.
 On Railway, set `DATABASE_URL` (Neon/Postgres) or attach a Volume at `/app/data` so settings, skills and MCP servers
 survive redeploys, and `set GITHUB_TOKEN=...` so J-Rock can push its own fixes (Railway then redeploys).
 

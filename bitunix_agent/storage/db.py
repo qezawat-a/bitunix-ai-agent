@@ -57,7 +57,9 @@ class DB:
         self._x("INSERT INTO journal(ts, chat_id, action, request, response, ok) VALUES (?,?,?,?,?,?)",
                 (time.time(), chat_id, action, json.dumps(request, default=str), json.dumps(response, default=str)[:20000], int(ok)))
 
-    def journal_rows(self, limit: int = 50) -> list[dict]:
+    def journal_rows(self, limit: int = 50, chat_id: str | None = None) -> list[dict]:
+        if chat_id:
+            return [dict(r) for r in self._x("SELECT * FROM journal WHERE chat_id=? ORDER BY id DESC LIMIT ?", (chat_id, limit))]
         return [dict(r) for r in self._x("SELECT * FROM journal ORDER BY id DESC LIMIT ?", (limit,))]
 
     # ---------------------------------------------------------------- alerts
@@ -77,8 +79,11 @@ class DB:
     def fire_alert(self, aid: str, repeat: bool):
         self._x("UPDATE alerts SET last_fired=?, active=? WHERE id=?", (time.time(), 1 if repeat else 0, aid))
 
-    def delete_alert(self, aid: str):
-        self._x("UPDATE alerts SET active=0 WHERE id=?", (aid,))
+    def delete_alert(self, aid: str, chat_id: str | None = None):
+        if chat_id:
+            self._x("UPDATE alerts SET active=0 WHERE id=? AND chat_id=?", (aid, chat_id))
+        else:
+            self._x("UPDATE alerts SET active=0 WHERE id=?", (aid,))
 
     # ---------------------------------------------------------------- scheduled tasks
     def add_task(self, chat_id, every_sec, prompt, first_run: float | None = None) -> str:
@@ -97,8 +102,11 @@ class DB:
     def bump_task(self, tid: str, every_sec: int):
         self._x("UPDATE tasks SET next_run=? WHERE id=?", (time.time() + every_sec, tid))
 
-    def delete_task(self, tid: str):
-        self._x("UPDATE tasks SET active=0 WHERE id=?", (tid,))
+    def delete_task(self, tid: str, chat_id: str | None = None):
+        if chat_id:
+            self._x("UPDATE tasks SET active=0 WHERE id=? AND chat_id=?", (tid, chat_id))
+        else:
+            self._x("UPDATE tasks SET active=0 WHERE id=?", (tid,))
 
     # ---------------------------------------------------------------- confirmations
     def add_confirmation(self, chat_id, tool, args, summary) -> str:

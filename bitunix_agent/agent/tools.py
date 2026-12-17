@@ -6,6 +6,7 @@ Two layers:
 2. Smart tools: sizing, opening/closing in either position mode, TP/SL, trailing stops, ladders, analysis,
    scanners, alerts, schedules, live WebSocket data, risk controls, journal, memory, calculator.
 """
+
 from __future__ import annotations
 
 import ast
@@ -77,25 +78,79 @@ def _d(desc: str, base: dict) -> dict:
 
 
 # ---------------------------------------------------------------------- safe calculator
-_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
-        ast.Pow: operator.pow, ast.Mod: operator.mod, ast.USub: operator.neg, ast.UAdd: operator.pos, ast.FloorDiv: operator.floordiv}
-_FUNCS = {k: getattr(math, k) for k in ("sqrt", "log", "log10", "exp", "floor", "ceil", "fabs")} | {"abs": abs, "min": min, "max": max, "round": round}
+# Bounds keep a single expression from pinning the event loop or the allocator:
+# `9**9**9` is finite-looking arithmetic but never returns, and `2**10**8` tries to
+# allocate a 12 MB integer. Anything outside these limits raises ValueError.
+_MAX_EXPONENT = 1024
+_MAX_RESULT = 1e100
+_MAX_NODES = 200
+
+
+def _check_number(v):
+    if isinstance(v, complex) or isinstance(v, bool):
+        raise ValueError("unsupported value")
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        raise ValueError("result is not finite")
+    if abs(v) > _MAX_RESULT:
+        raise ValueError("result too large")
+    return v
+
+
+_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.Mod: operator.mod,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+    ast.FloorDiv: operator.floordiv,
+}
+_FUNCS = {k: getattr(math, k) for k in ("sqrt", "log", "log10", "exp", "floor", "ceil", "fabs")} | {
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "round": round,
+}
 
 
 def safe_eval(expr: str) -> float:
+    if not isinstance(expr, str) or len(expr) > 1000:
+        raise ValueError("expression too long")
+    tree = ast.parse(expr.replace("^", "**"), mode="eval")
+    nodes = 0
+
     def ev(n):
+        nonlocal nodes
+        nodes += 1
+        if nodes > _MAX_NODES:
+            raise ValueError("expression too complex")
         if isinstance(n, ast.Expression):
             return ev(n.body)
-        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
-            return n.value
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            return _check_number(n.value)
         if isinstance(n, ast.BinOp) and type(n.op) in _OPS:
-            return _OPS[type(n.op)](ev(n.left), ev(n.right))
+            left, right = ev(n.left), ev(n.right)
+            if isinstance(n.op, ast.Pow):
+                if abs(right) > _MAX_EXPONENT or (isinstance(left, (int, float)) and abs(left) > _MAX_RESULT):
+                    raise ValueError("exponent too large")
+                # A non-integer base raised to a huge exponent is finite in float terms but
+                # `1.0000001 ** 1e9` still overflows; the result check below catches it.
+            try:
+                return _check_number(_OPS[type(n.op)](left, right))
+            except (OverflowError, ZeroDivisionError, MemoryError) as e:
+                raise ValueError(f"math error: {e}") from None
         if isinstance(n, ast.UnaryOp) and type(n.op) in _OPS:
-            return _OPS[type(n.op)](ev(n.operand))
+            return _check_number(_OPS[type(n.op)](ev(n.operand)))
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in _FUNCS:
-            return _FUNCS[n.func.id](*[ev(a) for a in n.args])
+            try:
+                return _check_number(_FUNCS[n.func.id](*[ev(a) for a in n.args]))
+            except (OverflowError, ValueError, TypeError, ZeroDivisionError) as e:
+                raise ValueError(f"math error: {e}") from None
         raise ValueError("unsupported expression")
-    return ev(ast.parse(expr.replace("^", "**"), mode="eval"))
+
+    return ev(tree)
 
 
 # ---------------------------------------------------------------------- registry
@@ -108,6 +163,7 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
         def deco(fn):
             tools[name] = Tool(name, desc, params, fn, mutating)
             return fn
+
         return deco
 
     # ---------------- 1) raw endpoints, generated from the official spec
@@ -115,13 +171,18 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
         props = {p["name"]: _param_schema(p) for p in ep["params"]}
         req = [p["name"] for p in ep["params"] if p["required"]]
         rules = "; ".join(json.dumps(r) for r in ep["rules"])
-        desc = (f"Official Bitunix futures endpoint {ep['method']} {ep['path']} ({'public' if ep['public'] else 'signed'}). "
-                + (" ".join(ep["notes"]) + " " if ep["notes"] else "") + (f"Rules: {rules}" if rules else ""))
+        desc = (
+            f"Official Bitunix futures endpoint {ep['method']} {ep['path']} ({'public' if ep['public'] else 'signed'}). "
+            + (" ".join(ep["notes"]) + " " if ep["notes"] else "")
+            + (f"Rules: {rules}" if rules else "")
+        )
 
         def make(k):
             async def fn(ctx: ToolContext, **args):
                 return await ctx.services.rest.call(k, args)
+
             return fn
+
         tools[f"api_{key}"] = Tool(f"api_{key}", desc, _obj(props, req), make(key), ep["mutating"])
 
     # ---------------- 2) smart tools
@@ -137,22 +198,32 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
         "risk_pct": _d("percent of available balance to risk if stop_loss hits (needs stop_loss)", N),
         "leverage": _d("set leverage before opening (only changed if different)", I),
         "margin_mode": {"type": "string", "enum": ["ISOLATION", "CROSS"]},
-        "take_profit": N, "stop_loss": N,
-        "take_profits": {"type": "array", "items": N,
-                         "description": "TP ladder: 2-4 prices, placed as separate partial TPs right after the fill"},
+        "take_profit": N,
+        "stop_loss": N,
+        "take_profits": {
+            "type": "array",
+            "items": N,
+            "description": "TP ladder: 2-4 prices, placed as separate partial TPs right after the fill",
+        },
         "tp_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]},
         "sl_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]},
         "tp_order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
         "sl_order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
-        "tp_order_price": N, "sl_order_price": N,
+        "tp_order_price": N,
+        "sl_order_price": N,
         "effect": {"type": "string", "enum": ["GTC", "IOC", "FOK", "POST_ONLY"]},
         "client_id": S,
         "skip_risk": _d("only when the user explicitly overrides the risk guard rails", B),
     }
 
-    @add("open_position", "Open a LONG or SHORT futures position the smart way: sizes from qty/notional/margin/risk, rounds to the "
-         "symbol's precision, sets leverage & margin mode if needed, validates TP/SL direction, HEDGE mode (tradeSide OPEN), "
-         "splits oversize orders. Attach TP/SL in the same call.", _obj(trade_props, ["symbol", "side"]), mutating=True)
+    @add(
+        "open_position",
+        "Open a LONG or SHORT futures position the smart way: sizes from qty/notional/margin/risk, rounds to the "
+        "symbol's precision, sets leverage & margin mode if needed, validates TP/SL direction, HEDGE mode (tradeSide OPEN), "
+        "splits oversize orders. Attach TP/SL in the same call.",
+        _obj(trade_props, ["symbol", "side"]),
+        mutating=True,
+    )
     async def _open(ctx, **a):
         ladder = a.pop("take_profits", None)
         if isinstance(a.get("take_profit"), (list, tuple)):
@@ -163,118 +234,292 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
             lad = None
             for _ in range(10):  # the market fill shows up as a position within a few seconds
                 await asyncio.sleep(1.0)
-                lad = await eng.set_tp_ladder(symbol=a["symbol"], side=a.get("side"), prices=ladder,
-                                              tp_stop_type=a.get("tp_stop_type") or "MARK_PRICE")
+                lad = await eng.set_tp_ladder(
+                    symbol=a["symbol"],
+                    side=a.get("side"),
+                    prices=ladder,
+                    tp_stop_type=a.get("tp_stop_type") or "MARK_PRICE",
+                )
                 if lad.get("ok") or "no open position" not in str(lad.get("problems")):
                     break
             res["tp_ladder"] = lad
         return res
 
-    @add("close_position", "Close a position fully (flash close) or partially (percent or qty), market or limit. HEDGE mode: tradeSide CLOSE + positionId.",
-         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "position_id": S,
-               "percent": _d("1-100, default 100", N), "qty": N, "order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]}, "price": N},
-              ["symbol"]), mutating=True)
+    @add(
+        "close_position",
+        "Close a position fully (flash close) or partially (percent or qty), market or limit. HEDGE mode: tradeSide CLOSE + positionId.",
+        _obj(
+            {
+                "symbol": S,
+                "side": {"type": "string", "enum": ["LONG", "SHORT"]},
+                "position_id": S,
+                "percent": _d("1-100, default 100", N),
+                "qty": N,
+                "order_type": {"type": "string", "enum": ["MARKET", "LIMIT"]},
+                "price": N,
+            },
+            ["symbol"],
+        ),
+        mutating=True,
+    )
     async def _close(ctx, **a):
         return await ctx.services.engine.close_position(**a)
 
-    @add("close_all_positions", "Close every position at market (optionally only one symbol).", _obj({"symbol": S}), mutating=True)
+    @add(
+        "close_all_positions",
+        "Close every position at market (optionally only one symbol).",
+        _obj({"symbol": S}),
+        mutating=True,
+    )
     async def _close_all(ctx, symbol=None):
         return await ctx.services.engine.close_all(symbol)
 
-    @add("reverse_position", "Close the position and open the same size in the opposite direction.",
-         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}}, ["symbol"]), mutating=True)
+    @add(
+        "reverse_position",
+        "Close the position and open the same size in the opposite direction.",
+        _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}}, ["symbol"]),
+        mutating=True,
+    )
     async def _rev(ctx, symbol, side=None):
         return await ctx.services.engine.reverse_position(symbol, side)
 
-    @add("set_tpsl", "Set or change take-profit / stop-loss on an open position. No qty/percent = whole-position TP/SL "
-         "(modified if one exists); qty/percent or LIMIT trigger orders = partial TP/SL order.",
-         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "position_id": S, "take_profit": N, "stop_loss": N,
-               "qty": N, "percent": N, **{k: trade_props[k] for k in ("tp_stop_type", "sl_stop_type", "tp_order_type", "sl_order_type",
-                                                                         "tp_order_price", "sl_order_price")}}, ["symbol"]), mutating=True)
+    @add(
+        "set_tpsl",
+        "Set or change take-profit / stop-loss on an open position. No qty/percent = whole-position TP/SL "
+        "(modified if one exists); qty/percent or LIMIT trigger orders = partial TP/SL order.",
+        _obj(
+            {
+                "symbol": S,
+                "side": {"type": "string", "enum": ["LONG", "SHORT"]},
+                "position_id": S,
+                "take_profit": N,
+                "stop_loss": N,
+                "qty": N,
+                "percent": N,
+                **{
+                    k: trade_props[k]
+                    for k in (
+                        "tp_stop_type",
+                        "sl_stop_type",
+                        "tp_order_type",
+                        "sl_order_type",
+                        "tp_order_price",
+                        "sl_order_price",
+                    )
+                },
+            },
+            ["symbol"],
+        ),
+        mutating=True,
+    )
     async def _tpsl(ctx, **a):
         return await ctx.services.engine.set_tpsl(**a)
 
-    @add("set_tp_ladder", "Take-profit LADDER on an open position: one partial TP order per price, so rungs never replace "
-         "each other (use this for 2-4 TP levels, NOT set_tpsl repeated). percents = share per rung (default equal). "
-         "Optional stop_loss for the whole position.",
-         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "position_id": S,
-               "prices": {"type": "array", "items": N, "description": "TP price of each rung"},
-               "percents": {"type": "array", "items": N, "description": "share of the position per rung, e.g. [25,25,25,25]"},
-               "stop_loss": N, "tp_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]}},
-              ["symbol", "prices"]), mutating=True)
+    @add(
+        "set_tp_ladder",
+        "Take-profit LADDER on an open position: one partial TP order per price, so rungs never replace "
+        "each other (use this for 2-4 TP levels, NOT set_tpsl repeated). percents = share per rung (default equal). "
+        "Optional stop_loss for the whole position.",
+        _obj(
+            {
+                "symbol": S,
+                "side": {"type": "string", "enum": ["LONG", "SHORT"]},
+                "position_id": S,
+                "prices": {"type": "array", "items": N, "description": "TP price of each rung"},
+                "percents": {
+                    "type": "array",
+                    "items": N,
+                    "description": "share of the position per rung, e.g. [25,25,25,25]",
+                },
+                "stop_loss": N,
+                "tp_stop_type": {"type": "string", "enum": ["MARK_PRICE", "LAST_PRICE"]},
+            },
+            ["symbol", "prices"],
+        ),
+        mutating=True,
+    )
     async def _ladder(ctx, **a):
         return await ctx.services.engine.set_tp_ladder(**a)
 
-    @add("move_stop_to_breakeven", "Move the stop loss to entry (+ small offset %) for a position.",
-         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "offset_pct": N}, ["symbol"]), mutating=True)
+    @add(
+        "move_stop_to_breakeven",
+        "Move the stop loss to entry (+ small offset %) for a position.",
+        _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "offset_pct": N}, ["symbol"]),
+        mutating=True,
+    )
     async def _be(ctx, symbol, side=None, offset_pct=0.05):
         return await ctx.services.engine.move_stop_to_breakeven(symbol, side, offset_pct)
 
-    @add("set_trailing_stop", "Trail the stop loss behind the best mark price by callback_pct, optionally only after activation_price.",
-         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "callback_pct": N, "activation_price": N},
-              ["symbol", "callback_pct"]), mutating=True)
+    @add(
+        "set_trailing_stop",
+        "Trail the stop loss behind the best mark price by callback_pct, optionally only after activation_price.",
+        _obj(
+            {
+                "symbol": S,
+                "side": {"type": "string", "enum": ["LONG", "SHORT"]},
+                "callback_pct": N,
+                "activation_price": N,
+            },
+            ["symbol", "callback_pct"],
+        ),
+        mutating=True,
+    )
     async def _trail(ctx, symbol, callback_pct, side=None, activation_price=None):
         pos = await ctx.services.engine.find_position(symbol, side)
         if not pos:
             return {"ok": False, "problems": ["no open position"]}
-        ctx.services.db.set_trailing(pos["positionId"], ctx.chat_id, normalize_symbol(symbol), pos_direction(pos), callback_pct, activation_price)
-        return {"ok": True, "trailing": {"positionId": pos["positionId"], "callback_pct": callback_pct, "activation_price": activation_price}}
+        ctx.services.db.set_trailing(
+            pos["positionId"], ctx.chat_id, normalize_symbol(symbol), pos_direction(pos), callback_pct, activation_price
+        )
+        return {
+            "ok": True,
+            "trailing": {
+                "positionId": pos["positionId"],
+                "callback_pct": callback_pct,
+                "activation_price": activation_price,
+            },
+        }
 
     @add("stop_trailing_stop", "Stop trailing for a position.", _obj({"position_id": S}, ["position_id"]))
     async def _untrail(ctx, position_id):
         ctx.services.db.stop_trailing(position_id)
         return {"ok": True}
 
-    @add("ladder_orders", "Scale in with several LIMIT orders evenly spaced between price_from and price_to.",
-         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "total_qty": N, "total_notional_usdt": N,
-               "price_from": N, "price_to": N, "count": I, "leverage": I, "take_profit": N, "stop_loss": N},
-              ["symbol", "side", "price_from", "price_to"]), mutating=True)
+    @add(
+        "ladder_orders",
+        "Scale in with several LIMIT orders evenly spaced between price_from and price_to.",
+        _obj(
+            {
+                "symbol": S,
+                "side": {"type": "string", "enum": ["LONG", "SHORT"]},
+                "total_qty": N,
+                "total_notional_usdt": N,
+                "price_from": N,
+                "price_to": N,
+                "count": I,
+                "leverage": I,
+                "take_profit": N,
+                "stop_loss": N,
+            },
+            ["symbol", "side", "price_from", "price_to"],
+        ),
+        mutating=True,
+    )
     async def _ladder(ctx, **a):
         return await ctx.services.engine.ladder_orders(**a)
 
-    @add("calc_position_size", "Compute the exact order qty (rounded to the symbol rules) without trading.",
-         _obj({"symbol": S, "price": N, "qty": N, "notional_usdt": N, "margin_usdt": N, "leverage": I, "risk_usdt": N, "risk_pct": N,
-               "stop_loss": N}, ["symbol"]))
+    @add(
+        "calc_position_size",
+        "Compute the exact order qty (rounded to the symbol rules) without trading.",
+        _obj(
+            {
+                "symbol": S,
+                "price": N,
+                "qty": N,
+                "notional_usdt": N,
+                "margin_usdt": N,
+                "leverage": I,
+                "risk_usdt": N,
+                "risk_pct": N,
+                "stop_loss": N,
+            },
+            ["symbol"],
+        ),
+    )
     async def _size(ctx, symbol, price=None, **a):
         eng = ctx.services.engine
         p = Decimal(str(price)) if price else await eng.mark_price(symbol)
         q, how = await eng.compute_qty(symbol, price=p, **a)
         from ..exchange.validation import fmt_decimal
-        return {"qty": fmt_decimal(q), "price": str(p), "notional_usdt": fmt_decimal(q * p), "how": how,
-                "margin_needed": str(q * p / a["leverage"]) if a.get("leverage") else None}
 
-    @add("estimate_liquidation", "Estimate the liquidation price for a planned isolated position from official position tiers.",
-         _obj({"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "entry": N, "leverage": I, "qty": N},
-              ["symbol", "side", "entry", "leverage", "qty"]))
+        return {
+            "qty": fmt_decimal(q),
+            "price": str(p),
+            "notional_usdt": fmt_decimal(q * p),
+            "how": how,
+            "margin_needed": str(q * p / a["leverage"]) if a.get("leverage") else None,
+        }
+
+    @add(
+        "estimate_liquidation",
+        "Estimate the liquidation price for a planned isolated position from official position tiers.",
+        _obj(
+            {"symbol": S, "side": {"type": "string", "enum": ["LONG", "SHORT"]}, "entry": N, "leverage": I, "qty": N},
+            ["symbol", "side", "entry", "leverage", "qty"],
+        ),
+    )
     async def _liq(ctx, **a):
         return await ctx.services.engine.estimate_liquidation(**a)
 
-    @add("account_overview", "Balance, positions, open orders, TP/SL orders, risk status, dry-run flag in one call.", _obj({}))
+    @add(
+        "account_overview",
+        "Balance, positions, open orders, TP/SL orders, risk status, dry-run flag in one call.",
+        _obj({}),
+    )
     async def _ov(ctx):
         return await ctx.services.engine.overview()
 
-    @add("market_snapshot", "Price, mark/index, 24h stats, funding, spread, order-book imbalance and trading rules for a symbol.",
-         _obj({"symbol": S}, ["symbol"]))
+    @add(
+        "market_snapshot",
+        "Price, mark/index, 24h stats, funding, spread, order-book imbalance and trading rules for a symbol.",
+        _obj({"symbol": S}, ["symbol"]),
+    )
     async def _snap(ctx, symbol):
         return await ctx.services.engine.market_snapshot(symbol)
 
-    @add("technical_analysis", "Indicators (EMA20/50/200, RSI, MACD, Bollinger, ATR, StochRSI, ADX, VWAP, swings, trend) on closed candles "
-         "PLUS the live forming candle from WebSocket and its summary (live_summary), all on last price by default.",
-         _obj({"symbol": S, "interval": {"type": "string", "enum": next(p["enum"] for p in SPEC["get_kline"]["params"] if p["name"] == "interval")},
-               "limit": I, "kline_type": {"type": "string", "enum": ["LAST_PRICE", "MARK_PRICE"]}}, ["symbol"]))
+    @add(
+        "technical_analysis",
+        "Indicators (EMA20/50/200, RSI, MACD, Bollinger, ATR, StochRSI, ADX, VWAP, swings, trend) on closed candles "
+        "PLUS the live forming candle from WebSocket and its summary (live_summary), all on last price by default.",
+        _obj(
+            {
+                "symbol": S,
+                "interval": {
+                    "type": "string",
+                    "enum": next(p["enum"] for p in SPEC["get_kline"]["params"] if p["name"] == "interval"),
+                },
+                "limit": I,
+                "kline_type": {"type": "string", "enum": ["LAST_PRICE", "MARK_PRICE"]},
+            },
+            ["symbol"],
+        ),
+    )
     async def _ta(ctx, symbol, interval="5m", limit=200, kline_type="LAST_PRICE"):
         return await ctx.services.engine.technical_analysis(symbol, interval, limit, kline_type)
 
-    @add("multi_timeframe_analysis", "Technical analysis on several timeframes at once. Pass the timeframes the user cares about "
-         "(e.g. [\"1m\",\"3m\",\"5m\",\"15m\"]); without intervals it uses ANALYSIS_INTERVALS.",
-         _obj({"symbol": S, "intervals": {"type": "array", "items": {"type": "string",
-                                                                     "enum": next(p["enum"] for p in SPEC["get_kline"]["params"] if p["name"] == "interval")},
-                                          "description": "Timeframes to analyze, e.g. [\"1m\",\"3m\",\"5m\",\"15m\"]"}}, ["symbol"]))
+    @add(
+        "multi_timeframe_analysis",
+        "Technical analysis on several timeframes at once. Pass the timeframes the user cares about "
+        '(e.g. ["1m","3m","5m","15m"]); without intervals it uses ANALYSIS_INTERVALS.',
+        _obj(
+            {
+                "symbol": S,
+                "intervals": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": next(p["enum"] for p in SPEC["get_kline"]["params"] if p["name"] == "interval"),
+                    },
+                    "description": 'Timeframes to analyze, e.g. ["1m","3m","5m","15m"]',
+                },
+            },
+            ["symbol"],
+        ),
+    )
     async def _mtf(ctx, symbol, intervals=None):
         return await ctx.services.engine.multi_timeframe(symbol, intervals)
 
-    @add("scan_market", "Rank all futures by 24h change, loss, volume or volatility.",
-         _obj({"sort_by": {"type": "string", "enum": ["change", "loss", "volume", "volatility", "abs_change"]}, "top": I, "min_quote_vol": N}))
+    @add(
+        "scan_market",
+        "Rank all futures by 24h change, loss, volume or volatility.",
+        _obj(
+            {
+                "sort_by": {"type": "string", "enum": ["change", "loss", "volume", "volatility", "abs_change"]},
+                "top": I,
+                "min_quote_vol": N,
+            }
+        ),
+    )
     async def _scan(ctx, sort_by="change", top=15, min_quote_vol=1_000_000):
         return await ctx.services.engine.scan_market(top, sort_by, min_quote_vol)
 
@@ -282,8 +527,11 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
     async def _fscan(ctx, top=15):
         return await ctx.services.engine.funding_scan(top)
 
-    @add("performance_report", "Win rate, total realized PnL, fees and funding from closed positions.",
-         _obj({"symbol": S, "days": N}))
+    @add(
+        "performance_report",
+        "Win rate, total realized PnL, fees and funding from closed positions.",
+        _obj({"symbol": S, "days": N}),
+    )
     async def _perf(ctx, symbol=None, days=30):
         start = int((time.time() - float(days) * 86400) * 1000)
         rows, skip = [], 0
@@ -297,19 +545,34 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
             if len(lst) < 100 or len(rows) >= 1000:
                 break
             skip += 100
-        pnl = [Decimal(r.get("realizedPNL") or 0) - Decimal(r.get("fee") or 0) + Decimal(r.get("funding") or 0) for r in rows]
+        pnl = [
+            Decimal(r.get("realizedPNL") or 0) - Decimal(r.get("fee") or 0) + Decimal(r.get("funding") or 0)
+            for r in rows
+        ]
         wins = [p for p in pnl if p > 0]
-        return {"positions": len(rows), "wins": len(wins), "win_rate_pct": round(len(wins) / len(rows) * 100, 2) if rows else None,
-                "net_pnl": str(sum(pnl, Decimal(0))), "gross_realized": str(sum((Decimal(r.get("realizedPNL") or 0) for r in rows), Decimal(0))),
-                "fees": str(sum((Decimal(r.get("fee") or 0) for r in rows), Decimal(0))),
-                "funding": str(sum((Decimal(r.get("funding") or 0) for r in rows), Decimal(0))),
-                "best": str(max(pnl)) if pnl else None, "worst": str(min(pnl)) if pnl else None,
-                "note": "net = realizedPNL - fee + funding (realizedPNL excludes fee and funding per docs)."}
+        return {
+            "positions": len(rows),
+            "wins": len(wins),
+            "win_rate_pct": round(len(wins) / len(rows) * 100, 2) if rows else None,
+            "net_pnl": str(sum(pnl, Decimal(0))),
+            "gross_realized": str(sum((Decimal(r.get("realizedPNL") or 0) for r in rows), Decimal(0))),
+            "fees": str(sum((Decimal(r.get("fee") or 0) for r in rows), Decimal(0))),
+            "funding": str(sum((Decimal(r.get("funding") or 0) for r in rows), Decimal(0))),
+            "best": str(max(pnl)) if pnl else None,
+            "worst": str(min(pnl)) if pnl else None,
+            "note": "net = realizedPNL - fee + funding (realizedPNL excludes fee and funding per docs).",
+        }
 
     # ---------------- live websocket data
-    @add("live_subscribe", "Subscribe to a live WebSocket channel: ticker, tickers, price, trade, depth_books, depth_book1/5/15, "
-         "or kline (give interval + price_type market|mark).",
-         _obj({"symbol": S, "channel": S, "interval": S, "price_type": {"type": "string", "enum": ["market", "mark"]}}, ["symbol", "channel"]))
+    @add(
+        "live_subscribe",
+        "Subscribe to a live WebSocket channel: ticker, tickers, price, trade, depth_books, depth_book1/5/15, "
+        "or kline (give interval + price_type market|mark).",
+        _obj(
+            {"symbol": S, "channel": S, "interval": S, "price_type": {"type": "string", "enum": ["market", "mark"]}},
+            ["symbol", "channel"],
+        ),
+    )
     async def _wsub(ctx, symbol, channel, interval=None, price_type="market"):
         ws = ctx.services.ws
         if channel == "kline":
@@ -318,24 +581,52 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
             await ws.subscribe(normalize_symbol(symbol), channel)
         return {"ok": True, "subscriptions": ws.public_subscriptions()}
 
-    @add("live_snapshot", "Latest live data received over WebSocket for a symbol (ticker, mark/index/funding, best bid/ask, book, last trades, live candle).",
-         _obj({"symbol": S}, ["symbol"]))
+    @add(
+        "live_snapshot",
+        "Latest live data received over WebSocket for a symbol (ticker, mark/index/funding, best bid/ask, book, last trades, live candle).",
+        _obj({"symbol": S}, ["symbol"]),
+    )
     async def _wsnap(ctx, symbol):
         ws, s = ctx.services.ws, normalize_symbol(symbol)
         bid, ask = ws.best_bid_ask(s)
-        return {"ticker": ws.tickers.get(s), "price": ws.prices.get(s), "best_bid": bid, "best_ask": ask,
-                "book": ws.book_snapshot(s, 10), "last_trades": list(ws.trades.get(s, []))[-10:],
-                "live_candles": {ch: v for (sym, ch), v in ws.klines.items() if sym == s}, "status": ws.status()}
+        return {
+            "ticker": ws.tickers.get(s),
+            "price": ws.prices.get(s),
+            "best_bid": bid,
+            "best_ask": ask,
+            "book": ws.book_snapshot(s, 10),
+            "last_trades": list(ws.trades.get(s, []))[-10:],
+            "live_candles": {ch: v for (sym, ch), v in ws.klines.items() if sym == s},
+            "status": ws.status(),
+        }
 
     @add("live_account_state", "Positions, orders, TP/SL and balance as pushed by the private WebSocket.", _obj({}))
     async def _wacct(ctx):
         ws = ctx.services.ws
-        return {"balance": ws.balance, "positions": ws.positions, "orders": ws.orders, "tpsl": ws.tpsl, "status": ws.status()}
+        return {
+            "balance": ws.balance,
+            "positions": ws.positions,
+            "orders": ws.orders,
+            "tpsl": ws.tpsl,
+            "status": ws.status(),
+        }
 
     # ---------------- alerts & schedules
-    @add("create_alert", "Notify the user when a condition is met. kind: price (last), mark, funding, pnl (unrealized PnL of the symbol).",
-         _obj({"symbol": S, "kind": {"type": "string", "enum": ["price", "mark", "funding", "pnl"]}, "op": {"type": "string", "enum": [">=", "<="]},
-               "value": N, "note": S, "repeat": B}, ["symbol", "kind", "op", "value"]))
+    @add(
+        "create_alert",
+        "Notify the user when a condition is met. kind: price (last), mark, funding, pnl (unrealized PnL of the symbol).",
+        _obj(
+            {
+                "symbol": S,
+                "kind": {"type": "string", "enum": ["price", "mark", "funding", "pnl"]},
+                "op": {"type": "string", "enum": [">=", "<="]},
+                "value": N,
+                "note": S,
+                "repeat": B,
+            },
+            ["symbol", "kind", "op", "value"],
+        ),
+    )
     async def _alert(ctx, symbol, kind, op, value, note="", repeat=False):
         aid = ctx.services.db.add_alert(ctx.chat_id, normalize_symbol(symbol), kind, op, value, note, repeat)
         return {"ok": True, "alert_id": aid}
@@ -346,13 +637,19 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
 
     @add("delete_alert", "Delete an alert.", _obj({"alert_id": S}, ["alert_id"]))
     async def _dalert(ctx, alert_id):
-        ctx.services.db.delete_alert(alert_id)
+        ctx.services.db.delete_alert(alert_id, chat_id=ctx.chat_id)
         return {"ok": True}
 
-    @add("schedule_task", "Run an instruction on a repeating schedule, as fast as every 0.25 minutes (15 s). "
-         "Quiet by default: the user is messaged only when something happens (signal, order, fill, TP/SL, new error, big move). "
-         "Set report_every_run=true only if the user wants a message on every run.",
-         _obj({"every_minutes": N, "instruction": S, "start_in_minutes": N, "report_every_run": B}, ["every_minutes", "instruction"]))
+    @add(
+        "schedule_task",
+        "Run an instruction on a repeating schedule, as fast as every 0.25 minutes (15 s). "
+        "Quiet by default: the user is messaged only when something happens (signal, order, fill, TP/SL, new error, big move). "
+        "Set report_every_run=true only if the user wants a message on every run.",
+        _obj(
+            {"every_minutes": N, "instruction": S, "start_in_minutes": N, "report_every_run": B},
+            ["every_minutes", "instruction"],
+        ),
+    )
     async def _sched(ctx, every_minutes, instruction, start_in_minutes=None, report_every_run=False):
         every = max(15, int(float(every_minutes) * 60))
         first = time.time() + float(start_in_minutes) * 60 if start_in_minutes is not None else None
@@ -360,8 +657,11 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
         tid = ctx.services.db.add_task(ctx.chat_id, every, prompt, first)
         return {"ok": True, "task_id": tid, "every_seconds": every, "quiet": not report_every_run}
 
-    @add("update_task", "Change a scheduled task: its interval and/or quiet mode.",
-         _obj({"task_id": S, "every_minutes": N, "report_every_run": B}, ["task_id"]))
+    @add(
+        "update_task",
+        "Change a scheduled task: its interval and/or quiet mode.",
+        _obj({"task_id": S, "every_minutes": N, "report_every_run": B}, ["task_id"]),
+    )
     async def _upd_task(ctx, task_id, every_minutes=None, report_every_run=None):
         db = ctx.services.db
         t = next((x for x in db.tasks(ctx.chat_id) if x["id"] == task_id), None)
@@ -380,18 +680,32 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
 
     @add("delete_task", "Stop a scheduled task.", _obj({"task_id": S}, ["task_id"]))
     async def _dtask(ctx, task_id):
-        ctx.services.db.delete_task(task_id)
+        ctx.services.db.delete_task(task_id, chat_id=ctx.chat_id)
         return {"ok": True}
 
     # ---------------- risk & modes
     @add("risk_status", "Current guard rails, kill switch and dry-run state.", _obj({}))
     async def _rs(ctx):
-        return {**ctx.services.engine.risk.status(), "dry_run": ctx.services.rest.dry_run,
-                "confirm_trades": ctx.services.settings.confirm_trades}
+        return {
+            **ctx.services.engine.risk.status(),
+            "dry_run": ctx.services.rest.dry_run,
+            "confirm_trades": ctx.services.settings.confirm_trades,
+        }
 
-    @add("update_risk_settings", "Change guard rails at runtime (only when the user asks).",
-         _obj({"max_leverage": I, "max_position_notional": N, "max_risk_per_trade_pct": N, "daily_loss_limit": N,
-               "require_stop_loss": B, "kill_switch": B}))
+    @add(
+        "update_risk_settings",
+        "Change guard rails at runtime (only when the user asks).",
+        _obj(
+            {
+                "max_leverage": I,
+                "max_position_notional": N,
+                "max_risk_per_trade_pct": N,
+                "daily_loss_limit": N,
+                "require_stop_loss": B,
+                "kill_switch": B,
+            }
+        ),
+    )
     async def _ur(ctx, **a):
         s = ctx.services.settings
         for k, v in a.items():
@@ -401,19 +715,26 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
                 setattr(s, k, v)
         return {"ok": True, **ctx.services.engine.risk.status()}
 
-    @add("set_dry_run", "Switch paper mode on/off. When on, mutating calls are validated and signed-ready but not sent.",
-         _obj({"enabled": B}, ["enabled"]))
+    @add(
+        "set_dry_run",
+        "Switch paper mode on/off. When on, mutating calls are validated and signed-ready but not sent.",
+        _obj({"enabled": B}, ["enabled"]),
+    )
     async def _dry(ctx, enabled):
         ctx.services.rest.dry_run = bool(enabled)
         try:  # remember it across restarts
             from ..extensions.store import SettingsStore
+
             SettingsStore(ctx.services.settings.db_path).set("DRY_RUN", "true" if enabled else "false")
         except Exception:
             pass
         return {"ok": True, "dry_run": ctx.services.rest.dry_run}
 
-    @add("set_confirmation_mode", "always = ask before every trade, never = execute directly, above = only above CONFIRM_ABOVE_NOTIONAL USDT.",
-         _obj({"mode": {"type": "string", "enum": ["always", "never", "above"]}, "above_notional": N}, ["mode"]))
+    @add(
+        "set_confirmation_mode",
+        "always = ask before every trade, never = execute directly, above = only above CONFIRM_ABOVE_NOTIONAL USDT.",
+        _obj({"mode": {"type": "string", "enum": ["always", "never", "above"]}, "above_notional": N}, ["mode"]),
+    )
     async def _conf(ctx, mode, above_notional=None):
         ctx.services.settings.confirm_trades = mode
         if above_notional is not None:
@@ -421,12 +742,19 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
         return {"ok": True, "confirm_trades": mode}
 
     # ---------------- confirmation flow
-    @add("confirm_action", "Execute a pending action after the user said yes. Pass the confirmation id.", _obj({"confirmation_id": S}, ["confirmation_id"]))
+    @add(
+        "confirm_action",
+        "Execute a pending action after the user said yes. Pass the confirmation id.",
+        _obj({"confirmation_id": S}, ["confirmation_id"]),
+    )
     async def _confirm(ctx, confirmation_id):
         row = ctx.services.db.take_confirmation(confirmation_id, ctx.chat_id)
         if not row:
-            return {"ok": False, "problems": ["confirmation id not found, already used or older than 10 minutes"],
-                    "pending": ctx.services.db.pending_confirmations(ctx.chat_id)}
+            return {
+                "ok": False,
+                "problems": ["confirmation id not found, already used or older than 10 minutes"],
+                "pending": ctx.services.db.pending_confirmations(ctx.chat_id),
+            }
         return await ctx.services.executor.execute(row["tool"], row["args"], ctx, confirmed=True)
 
     @add("list_pending_confirmations", "Actions waiting for the user's yes.", _obj({}))
@@ -434,34 +762,68 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
         return ctx.services.db.pending_confirmations(ctx.chat_id)
 
     # ---------------- knowledge & utilities
-    @add("api_docs", "Read the official spec of a Bitunix endpoint or WebSocket channel (params, enums, rules, notes, response fields, doc URL). "
-         "Call with no name to list everything.", _obj({"name": S}))
+    @add(
+        "api_docs",
+        "Read the official spec of a Bitunix endpoint or WebSocket channel (params, enums, rules, notes, response fields, doc URL). "
+        "Call with no name to list everything.",
+        _obj({"name": S}),
+    )
     async def _docs(ctx, name=None):
         if not name:
-            return {"rest_endpoints": {k: f"{v['method']} {v['path']}" for k, v in SPEC.items()}, "ws_channels": list(WS_CHANNELS)}
+            return {
+                "rest_endpoints": {k: f"{v['method']} {v['path']}" for k, v in SPEC.items()},
+                "ws_channels": list(WS_CHANNELS),
+            }
         name = name.replace("api_", "")
         if name in SPEC:
             return SPEC[name]
         if name in WS_CHANNELS:
             return WS_CHANNELS[name]
         from ..exchange.errors import ERROR_CODES, FIX_HINTS
+
         if name.isdigit():
             c = int(name)
             return {"code": c, "official": ERROR_CODES.get(c), "hint": FIX_HINTS.get(c)}
         return {"error": f"unknown {name}", "available": list(SPEC) + list(WS_CHANNELS)}
 
-    @add("raw_request", "Signed request to any Bitunix futures path (for endpoints added after this build). GET params go in params, POST in params as body.",
-         _obj({"method": {"type": "string", "enum": ["GET", "POST"]}, "path": S, "params": {"type": "object"}, "signed": B}, ["method", "path"]), mutating=True)
+    @add(
+        "raw_request",
+        "Signed request to any Bitunix futures path (for endpoints added after this build). GET params go in params, POST in params as body.",
+        _obj(
+            {
+                "method": {"type": "string", "enum": ["GET", "POST"]},
+                "path": S,
+                "params": {"type": "object"},
+                "signed": B,
+            },
+            ["method", "path"],
+        ),
+        mutating=True,
+    )
     async def _raw(ctx, method, path, params=None, signed=True):
         if method == "GET":
             return await ctx.services.rest.request("GET", path, query=params or {}, signed=signed)
         return await ctx.services.rest.request("POST", path, body=params or {}, signed=signed)
 
-    @add("calculator", "Evaluate arithmetic (+ - * / ** %, sqrt, log, exp, min, max, round, abs).", _obj({"expression": S}, ["expression"]))
+    @add(
+        "calculator",
+        "Evaluate arithmetic (+ - * / ** %, sqrt, log, exp, min, max, round, abs).",
+        _obj({"expression": S}, ["expression"]),
+    )
     async def _calc(ctx, expression):
-        return {"result": safe_eval(expression)}
+        # Run in a worker thread with a hard deadline: even a pathological expression
+        # must never block the event loop (WS pings, trailing stops, Telegram).
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(safe_eval, expression), timeout=2.0)
+        except asyncio.TimeoutError:
+            return {"error": "expression too expensive", "hint": "keep exponents small"}
+        return {"result": result}
 
-    @add("remember", "Save a long-term note about the user's preferences or strategy (key/value).", _obj({"key": S, "value": S}, ["key", "value"]))
+    @add(
+        "remember",
+        "Save a long-term note about the user's preferences or strategy (key/value).",
+        _obj({"key": S, "value": S}, ["key", "value"]),
+    )
     async def _rem(ctx, key, value):
         ctx.services.db.set_note(key, value)
         return {"ok": True}
@@ -471,24 +833,33 @@ def build_tools(finance_store: Any = None) -> dict[str, Tool]:
         ctx.services.db.delete_note(key)
         return {"ok": True}
 
-    @add("trade_journal", "Recent actions this agent took on the exchange (requests, responses, success).", _obj({"limit": I}))
+    @add(
+        "trade_journal",
+        "Recent actions this agent took on the exchange (requests, responses, success).",
+        _obj({"limit": I}),
+    )
     async def _journal(ctx, limit=20):
-        return ctx.services.db.journal_rows(limit)
+        return ctx.services.db.journal_rows(limit, chat_id=ctx.chat_id)
 
     @add("server_time", "Current UTC and local time, and the client clock offset vs the Bitunix server.", _obj({}))
     async def _time(ctx):
-        return {"utc_ms": int(time.time() * 1000), "utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
-                "clock_offset_ms": ctx.services.rest.clock_offset_ms}
+        return {
+            "utc_ms": int(time.time() * 1000),
+            "utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+            "clock_offset_ms": ctx.services.rest.clock_offset_ms,
+        }
 
     # ---------------- 3) finance: ledger, budgets, forecasts (see bitunix_agent/finance/)
     # Registered here so one tool list reaches both sides of the agent: trading and the books.
     try:
         from ..finance.tools import build_finance_tools
         import os as _os
+
         db_path = _os.getenv("FINANCE_DB_PATH") or _os.getenv("DB_PATH", "data/agent.db")
         tools.update(build_finance_tools(finance_store=finance_store, db_path=db_path))
     except Exception as e:  # finance must never take the trading agent down
         import logging
+
         logging.getLogger("bitunix.tools").warning("finance tools unavailable: %s", e)
 
     return tools
@@ -504,13 +875,41 @@ class ToolExecutor:
         if not tool.mutating or self.s.rest.dry_run:
             return False
         if tool.name.startswith("finance_") or tool.name in ("add_transaction", "add_transactions_bulk"):
-            return False   # local bookkeeping, not an exchange order: reversible via finance_edit/reverse_transaction
+            return False  # local bookkeeping, not an exchange order: reversible via finance_edit/reverse_transaction
+        # raw_request can hit ANY path with ANY body (including place_order), so it is never
+        # exempt from the confirmation gate, regardless of mode or notional.
+        if tool.name == "raw_request":
+            return True
+        # Code-execution / host-mutating tools are gated regardless of CONFIRM_TRADES mode:
+        # a shell command or a persisted Python tool is never "a small trade". `set_setting`
+        # is the one exception: it is how the owner turns DRY_RUN on/off and tunes risk
+        # limits from chat, so it must stay usable without a ticket.
+        if tool.name in (
+            "run_shell",
+            "run_python",
+            "create_tool",
+            "add_mcp_server",
+            "write_file",
+            "edit_file",
+            "git_commit_push",
+            "restart_agent",
+            "install_skill_from_url",
+        ):
+            return True
+        if tool.name == "set_setting":
+            return False
         mode = self.s.settings.confirm_trades
         if mode == "never":
             return False
         if mode == "above":
-            n = args.get("notional_usdt") or (float(args["qty"]) * float(args["price"]) if args.get("qty") and args.get("price") else None)
-            if n is not None and float(n) < self.s.settings.confirm_above_notional and tool.name not in ("close_all_positions", "api_close_all_position", "raw_request"):
+            n = args.get("notional_usdt") or (
+                float(args["qty"]) * float(args["price"]) if args.get("qty") and args.get("price") else None
+            )
+            if (
+                n is not None
+                and float(n) < self.s.settings.confirm_above_notional
+                and tool.name not in ("close_all_positions", "api_close_all_position")
+            ):
                 return False
         return True
 
@@ -522,9 +921,13 @@ class ToolExecutor:
         if not confirmed and self.needs_confirmation(tool, args):
             summary = f"{name} {json.dumps(args, default=str)}"
             cid = self.s.db.add_confirmation(ctx.chat_id, name, args, summary)
-            return {"status": "PENDING_CONFIRMATION", "confirmation_id": cid, "summary": summary,
-                    "instruction": "Show the user exactly what will happen (symbol, side, size, price, leverage, TP/SL, est. margin) and ask for a yes. "
-                                   "When they confirm, call confirm_action with this id."}
+            return {
+                "status": "PENDING_CONFIRMATION",
+                "confirmation_id": cid,
+                "summary": summary,
+                "instruction": "Show the user exactly what will happen (symbol, side, size, price, leverage, TP/SL, est. margin) and ask for a yes. "
+                "When they confirm, call confirm_action with this id.",
+            }
         try:
             res = await tool.fn(ctx, **args)
             if tool.mutating:
@@ -533,7 +936,10 @@ class ToolExecutor:
         except (BitunixAPIError, ValidationError, BitunixNetworkError) as e:
             if tool.mutating:
                 self.s.db.journal(ctx.chat_id, name, args, e.to_dict(), False)
-            return {**e.to_dict(), "next_step": "Use the hint to correct the call and try again, or choose another tool. Do not give up."}
+            return {
+                **e.to_dict(),
+                "next_step": "Use the hint to correct the call and try again, or choose another tool. Do not give up.",
+            }
         except TypeError as e:
             return {"error": "bad_arguments", "detail": str(e), "schema": tool.parameters}
         except Exception as e:  # never crash the conversation

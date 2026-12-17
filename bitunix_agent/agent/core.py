@@ -177,6 +177,10 @@ class Agent:
             await self.ws.start_private()
             try:
                 await self.engine.account()  # learns position mode for validation
+                # Validation must follow the account's real mode: HEDGE-shaped orders
+                # (tradeSide/positionId) are rejected on a ONE_WAY account.
+                self.rest.position_mode = await self.engine.position_mode()
+                log.info("account position mode: %s", self.rest.position_mode)
             except Exception as e:
                 log.warning("account check failed: %s", e)
         self.monitor.start()
