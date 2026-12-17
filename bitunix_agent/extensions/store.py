@@ -30,6 +30,8 @@ KNOWN = {
     "WORKSPACE_DIR": "folder for projects J-Rock works on", "SHELL_TIMEOUT": "seconds per shell command",
     "DATABASE_URL": "Postgres/Neon URL; memory, settings, skills and MCP survive redeploys (restart needed)",
     "API_HOST": "listen address, keep 0.0.0.0 (never a domain)", "API_PORT": "listen port, default 8080",
+    "WS_LOGIN_SIGN_VARIANT": "private WebSocket login signature form: params (canonical sign.md) or simple (prepare demo)",
+    "WS_LOGIN_TIMESTAMP_UNIT": "private WebSocket login timestamp unit: seconds (docs) or milliseconds",
 }
 NEEDS_RESTART = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_PROXY", "TELEGRAM_API_URL", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_PROXY",
                  "API_TOKEN", "BITUNIX_PROXY", "WATCH_SYMBOLS", "DATABASE_URL", "API_HOST", "API_PORT"}

@@ -103,7 +103,9 @@ class Agent:
         self.rest = BitunixREST(settings.bitunix_api_key, settings.bitunix_secret_key, base_url=settings.bitunix_rest_url,
                                 dry_run=settings.dry_run, proxy=settings.http_proxy)
         self.ws = BitunixWS(settings.bitunix_api_key, settings.bitunix_secret_key, public_url=settings.bitunix_ws_public,
-                            private_url=settings.bitunix_ws_private)
+                            private_url=settings.bitunix_ws_private,
+                            login_sign_variant=settings.ws_login_sign_variant,
+                            login_timestamp_unit=settings.ws_login_timestamp_unit)
         self.engine = TradingEngine(self.rest, self.ws, settings, RiskManager(settings))
         self.services = Services(settings, self.rest, self.ws, self.engine, self.db)
         self.tools = build_tools()

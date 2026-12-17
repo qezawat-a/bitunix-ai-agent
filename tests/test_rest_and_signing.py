@@ -33,6 +33,48 @@ def test_ws_login_sign():
     assert len(a["nonce"]) < 64
 
 
+def test_ws_login_sign_variants_differ():
+    """The two official pages disagree; the two forms must not produce the same signature."""
+    simple = ws_login_args("k", "s", variant="simple")
+    params = ws_login_args("k", "s", variant="params")
+    assert simple["sign"] != params["sign"]
+    # Both send the same fields.
+    assert set(simple) == set(params) == {"apiKey", "timestamp", "nonce", "sign"}
+
+
+def test_ws_login_sign_simple_variant_matches_prepare_demo():
+    # websocket/prepare (the WebSocket login page) signs without a params string:
+    #   digest = SHA256(nonce + timestamp + apiKey); sign = SHA256(digest + secretKey)
+    a = ws_login_args("k", "s", variant="simple")
+    digest = h(a["nonce"] + str(a["timestamp"]) + "k")
+    assert a["sign"] == h(digest + "s")
+
+
+def test_ws_login_sign_uses_canonical_params_form():
+    # common/sign "WebSocket API Signature": every field except sign, sorted by ASCII
+    # key, concatenated as key+value with spaces removed, appended to the digest input.
+    a = ws_login_args("k", "s", variant="params")
+    params = "apiKeyknonce" + a["nonce"] + "timestamp" + str(a["timestamp"])
+    digest = h(a["nonce"] + str(a["timestamp"]) + "k" + params)
+    assert a["sign"] == h(digest + "s")
+
+
+def test_ws_login_timestamp_units():
+    seconds = ws_login_args("k", "s", timestamp_unit="seconds")
+    millis = ws_login_args("k", "s", timestamp_unit="milliseconds")
+    assert seconds["timestamp"] < 10**11
+    assert millis["timestamp"] > 10**11
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"variant": "nope"},
+    {"timestamp_unit": "nope"},
+])
+def test_ws_login_rejects_unknown_options(kwargs):
+    with pytest.raises(ValueError):
+        ws_login_args("k", "s", **kwargs)
+
+
 class Recorder:
     def __init__(self, data=None):
         self.reqs = []

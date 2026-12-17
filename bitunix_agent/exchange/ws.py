@@ -52,6 +52,82 @@ def parse_ws_time(v: Any) -> int | None:
         return None
 
 
+def _redact(text: str, api_key: str = "", secret_key: str = "") -> str:
+    """Server payloads can echo credentials; never let them reach the logs."""
+    for secret in (api_key, secret_key):
+        if secret and len(secret) >= 8:
+            text = text.replace(secret, "***")
+    return text[:200]
+
+
+def _login_rejection_code(code: Any) -> str:
+    """Documented Bitunix authentication error codes (api-docs/futures/ErrorCode)."""
+    documented = {
+        10003: "api-key is empty (check BITUNIX_API_KEY)",
+        10004: "deployment IP is not in the API key IP whitelist",
+        10005: "exchange rate limit hit; retry later",
+        10006: "requests too frequent; retry later",
+        10007: "signature error (check API key/secret and clock sync)",
+        10008: "parameter does not comply with the required rule",
+        10010: "nonce too long (must be shorter than 64 characters)",
+        10011: "timestamp outside the 60,000 ms server-time window (check clock sync)",
+    }
+    for key, message in documented.items():
+        if code in (key, str(key)):
+            return f"login rejected ({key}): {message}"
+    if code is None:
+        return "login acknowledgement rejected"
+    return f"login acknowledgement rejected (code={code})"
+
+
+def login_verdict(msg: dict, api_key: str, secret_key: str) -> tuple[bool, str, bool]:
+    """Interpret the exchange's login acknowledgement.
+
+    The live private endpoint answers with the verdict nested in "data"
+    (verified against wss://fapi.bitunix.com/private/):
+        {"op": "connect", "data": {"result": true}}
+        {"op": "login",  "data": {"result": true}}
+        {"op": "login",  "data": {"result": false, "msg": "..."}}
+
+    Older servers used a top-level "code" or "success". All of them are read
+    here, because reading only "code" makes a successful login look rejected
+    and treating any "login" frame as a success makes a rejected login look
+    authenticated.
+
+    Returns (accepted, reason, answered): "answered" is False when the payload
+    carried no login verdict at all.
+
+    api_key and secret_key are required so that the exchange's message is always
+    redacted against both credentials before it can reach a log line.
+    """
+    raw_data = msg.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+    result = data.get("result", msg.get("result"))
+    code = data.get("code", msg.get("code"))
+    success = data.get("success", msg.get("success"))
+    text = str(data.get("msg") or msg.get("msg") or "")
+    if text:
+        text = _redact(text, api_key, secret_key)
+    answered = result is not None or code is not None or success is not None
+
+    if result is False or success is False:
+        reason = _login_rejection_code(code)
+        return False, f"{reason}: {text}" if text else reason, answered
+    if code is not None:
+        try:
+            ok_code = int(code) == 0
+        except (TypeError, ValueError):
+            ok_code = False
+        if not ok_code:
+            reason = _login_rejection_code(code)
+            return False, f"{reason}: {text}" if text else reason, answered
+    if result is True or success is True:
+        return True, "", answered
+    if code is not None:
+        return True, "", answered
+    return False, "login acknowledgement rejected (unrecognized server response shape)", answered
+
+
 class _Throttle:
     def __init__(self, per_sec: int):
         self.min_gap = 1.0 / max(per_sec - 1, 1)  # stay one under the limit
@@ -76,6 +152,7 @@ class _Conn:
         self.throttle = _Throttle(WS_MAX_MESSAGES_PER_SEC)
         self.connected = asyncio.Event()
         self.logged_in = asyncio.Event()
+        self.login_error: str | None = None
         self._task: asyncio.Task | None = None
         self._stop = False
         self.last_msg = 0.0
@@ -140,13 +217,17 @@ class _Conn:
 
     async def _login(self):
         await self.throttle.wait()
-        args = ws_login_args(self.owner.api_key, self.owner.secret_key)
+        args = ws_login_args(self.owner.api_key, self.owner.secret_key,
+                             variant=self.owner.login_sign_variant,
+                             timestamp_unit=self.owner.login_timestamp_unit)
         await self.ws.send(json.dumps({"op": "login", "args": [args]}, separators=(",", ":")))
         # official demo subscribes after a short delay; we wait for the login ack or 2 s
         try:
             await asyncio.wait_for(self.logged_in.wait(), 2)
         except asyncio.TimeoutError:
-            pass
+            # A rejected login never sets logged_in; report why instead of a bare timeout.
+            log.warning("ws %s login ack timeout%s", self.name,
+                        f": {self.login_error}" if self.login_error else "")
 
     async def _send_subs(self, op: str, args: list[dict]):
         # several args fit in one message; chunk to keep messages small
@@ -161,8 +242,11 @@ class _Conn:
 class BitunixWS:
     def __init__(self, api_key: str = "", secret_key: str = "", *, public_url: str = WS_PUBLIC_URL,
                  private_url: str = WS_PRIVATE_URL, ping_interval: float = 15.0, proxy: Any = None,
-                 kline_history: int = 500, trade_history: int = 500):
+                 kline_history: int = 500, trade_history: int = 500,
+                 login_sign_variant: str = "params", login_timestamp_unit: str = "seconds"):
         self.api_key, self.secret_key = api_key, secret_key
+        self.login_sign_variant = login_sign_variant
+        self.login_timestamp_unit = login_timestamp_unit
         self.public_url, self.private_url = public_url, private_url
         self.ping_interval = ping_interval
         self.proxy = proxy
@@ -298,14 +382,29 @@ class BitunixWS:
         if op == "ping":
             return
         if op == "login" or (conn.private and msg.get("event") == "login") or (op and "login" in str(op)):
-            conn.logged_in.set()
-            log.info("ws private login response: %s", str(msg)[:200])
+            # The verdict decides. The live endpoint nests it in "data"
+            # ({"op":"login","data":{"result":true}}); a rejected login must not
+            # mark the socket as authenticated.
+            accepted, reason, _ = login_verdict(msg, self.api_key, self.secret_key)
+            if accepted:
+                conn.logged_in.set()
+                log.info("ws private login acknowledged")
+            else:
+                conn.login_error = reason
+                log.warning("ws private login rejected: %s", reason)
             return
         ch = msg.get("ch")
         if not ch:
-            if conn.private and not conn.logged_in.is_set() and msg.get("code") in (0, "0"):
-                conn.logged_in.set()
-            log.debug("ws non-channel msg: %s", str(msg)[:300])
+            # Older servers send a bare {code: 0} acknowledgement. Only a payload
+            # with no op and no event can be that acknowledgement; anything else
+            # is an unrelated operation and must not imply authentication.
+            if conn.private and not conn.logged_in.is_set() and not op and not msg.get("event"):
+                accepted, reason, answered = login_verdict(msg, self.api_key, self.secret_key)
+                if accepted:
+                    conn.logged_in.set()
+                elif answered:
+                    conn.login_error = reason
+            log.debug("ws non-channel msg: %s", _redact(str(msg), self.api_key, self.secret_key))
             return
         if conn.private:
             conn.logged_in.set()
