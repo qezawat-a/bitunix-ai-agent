@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bitunix AI Agent — Target Architecture</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --border:#2d3644; --text:#e6edf3; --muted:#9aa7b4;
+    --accent:#58a6ff; --green:#3fb950; --amber:#d29922; --red:#f85149; --purple:#bc8cff; --teal:#39c5cf;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  .wrap{max-width:1120px;margin:0 auto;padding:0 28px 90px}
+  header{padding:54px 0 26px;border-bottom:1px solid var(--border);margin-bottom:34px}
+  .eyebrow{color:var(--accent);font:600 12px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase}
+  h1{font-size:38px;line-height:1.15;margin:14px 0 12px;letter-spacing:-.02em}
+  .sub{color:var(--muted);max-width:760px;font-size:16px}
+  .meta{margin-top:18px;display:flex;gap:8px;flex-wrap:wrap}
+  .pill{border:1px solid var(--border);background:var(--panel);border-radius:999px;padding:4px 12px;font:500 12px/1.6 var(--mono);color:var(--muted)}
+  .pill b{color:var(--text);font-weight:600}
+  h2{font-size:24px;margin:56px 0 6px;letter-spacing:-.01em;scroll-margin-top:20px}
+  h2 .num{color:var(--accent);font:600 14px/1 var(--mono);margin-right:10px;vertical-align:2px}
+  h3{font-size:17px;margin:26px 0 8px}
+  p{margin:10px 0}
+  a{color:var(--accent)}
+  code{font-family:var(--mono);font-size:.9em;background:#1f2733;border:1px solid #2a3442;border-radius:5px;padding:1px 6px}
+  .lead{color:var(--muted);max-width:820px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px 20px}
+  .card h4{margin:0 0 6px;font-size:14px}
+  .card p{margin:0;color:var(--muted);font-size:13.5px}
+  .stat .v{font:700 28px/1.1 var(--mono);color:var(--text)}
+  .stat .k{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}
+  table{width:100%;border-collapse:collapse;margin:14px 0;font-size:13.5px}
+  th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--border);vertical-align:top}
+  th{color:var(--muted);font:600 11px/1.4 var(--mono);text-transform:uppercase;letter-spacing:.08em}
+  td code{white-space:nowrap}
+  tr:hover td{background:#151b24}
+  .tag{display:inline-block;border-radius:5px;padding:1px 7px;font:600 11px/1.6 var(--mono)}
+  .t-red{background:rgba(248,81,73,.14);color:#ff8b84}
+  .t-amber{background:rgba(210,153,34,.15);color:#e3b341}
+  .t-green{background:rgba(63,185,80,.14);color:#56d364}
+  .t-blue{background:rgba(88,166,255,.14);color:#79c0ff}
+  .t-purple{background:rgba(188,140,255,.14);color:#d2a8ff}
+  .callout{border-left:3px solid var(--accent);background:var(--panel);padding:13px 18px;border-radius:0 10px 10px 0;margin:16px 0;color:#cbd5e1}
+  .callout.warn{border-color:var(--amber)}
+  .callout.risk{border-color:var(--red)}
+  figure{margin:18px 0 6px;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px}
+  figcaption{color:var(--muted);font-size:12.5px;margin-top:8px;text-align:center}
+  svg{display:block;width:100%;height:auto}
+  svg text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  .mono{font-family:var(--mono)}
+  .node{fill:#1c2330;stroke:#3a4556;stroke-width:1.2}
+  .node-blue{fill:#152437;stroke:#2f6fb8}
+  .node-green{fill:#12281a;stroke:#2e7d3d}
+  .node-red{fill:#2c1616;stroke:#8b3333}
+  .node-purple{fill:#1e1930;stroke:#6e4fb3}
+  .node-teal{fill:#10252a;stroke:#25717c}
+  .node-amber{fill:#2a2111;stroke:#8d6a1e}
+  .lbl{fill:#e6edf3;font-size:12px;font-weight:600}
+  .sub-lbl{fill:#9aa7b4;font-size:10.5px}
+  .edge{stroke:#5b6b7f;stroke-width:1.4;fill:none}
+  .edge-blue{stroke:#4a90d9}.edge-green{stroke:#3fb950}.edge-red{stroke:#f85149}.edge-amber{stroke:#d29922}
+  .edge-dash{stroke-dasharray:5 5}
+  .arrow{fill:#5b6b7f}
+  .arrow-red{fill:#f85149}.arrow-green{fill:#3fb950}
+  .phase{display:grid;grid-template-columns:120px 1fr;gap:16px;padding:14px 0;border-bottom:1px solid var(--border)}
+  .phase .when{font:600 12px/1.5 var(--mono);color:var(--accent)}
+  .phase .what h4{margin:0 0 3px;font-size:15px}
+  .phase .what p{margin:0;color:var(--muted);font-size:13.5px}
+  .bar-row{display:grid;grid-template-columns:150px 1fr;gap:12px;align-items:center;margin:7px 0;font-size:13px}
+  .bar-track{height:12px;background:#1c2330;border-radius:3px;overflow:hidden;position:relative}
+  .bar{height:100%;border-radius:3px}
+  .toc{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 0}
+  .toc a{text-decoration:none;color:var(--muted);border:1px solid var(--border);border-radius:7px;padding:5px 10px;font-size:12.5px;background:var(--panel)}
+  .toc a:hover{color:var(--text);border-color:var(--accent)}
+  .footer{margin-top:70px;padding-top:20px;border-top:1px solid var(--border);color:var(--muted);font-size:12.5px}
+  @media(max-width:820px){.grid2,.grid3{grid-template-columns:1fr}.wrap{padding:0 16px 60px}h1{font-size:29px}}
+  @media print{body{background:#fff;color:#111}.card,figure,.callout{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="eyebrow">Architecture Review · Draft v1.0</div>
+  <h1>Bitunix AI Agent<br>Target Architecture &amp; Long-Term Plan</h1>
+  <p class="sub">A chat-first futures trading agent that exposes 35 exchange endpoints, a double-entry ledger, alerts and self-written tools through one LLM loop. This review proposes the smallest architecture that removes its structural failure modes and a phased path to it.</p>
+  <div class="meta">
+    <span class="pill"><b>Input</b> main @ 2ed82ca</span>
+    <span class="pill"><b>~13.0k</b> LOC Python</span>
+    <span class="pill"><b>198</b> tests passing</span>
+    <span class="pill"><b>1</b> process today</span>
+    <span class="pill"><b>Date</b> 2026-12-17</span>
+  </div>
+  <div class="toc">
+    <a href="#tldr">Executive summary</a>
+    <a href="#now">Where it is today</a>
+    <a href="#target">Target architecture</a>
+    <a href="#order">Order path</a>
+    <a href="#state">State ownership</a>
+    <a href="#runtime">Runtime &amp; reliability</a>
+    <a href="#security">Security</a>
+    <a href="#adr">Decisions</a>
+    <a href="#plan">Roadmap</a>
+    <a href="#mapping">Code mapping</a>
+  </div>
+</header>
+
+<!-- ================================================================ -->
+<h2 id="tldr"><span class="num">01</span>Executive summary</h2>
+<p class="lead">The code is well-built for its scale. The problem is not code quality — it is topology: one mutable object graph, one identity space, and in-memory state on the money path.</p>
+
+<div class="grid3" style="margin-top:16px">
+  <div class="card stat"><div class="v">1</div><div class="k">process · 1 Agent object</div></div>
+  <div class="card stat"><div class="v">5</div><div class="k">poll loops · 1–5 s ticks</div></div>
+  <div class="card stat"><div class="v">1</div><div class="k">identity = chat_id, no tenant</div></div>
+</div>
+
+<h3>What actually breaks as the system grows</h3>
+<table>
+  <thead><tr><th>Failure mode</th><th>Why it happens today</th><th>Severity</th></tr></thead>
+  <tbody>
+    <tr><td>Duplicate or lost orders</td><td>Mutating tools run concurrently in one model turn; a timeout after submit has no durable record; confirmation is in-process with a TTL.</td><td><span class="tag t-red">critical</span></td></tr>
+    <tr><td>Secret exfiltration via the model</td><td><code>create_tool</code>, <code>run_shell</code>, <code>git_push</code> execute arbitrary code in the process that holds the exchange and LLM keys.</td><td><span class="tag t-red">critical</span></td></tr>
+    <tr><td>Duplicate side effects on 2 replicas</td><td>Five unconditional <code>Monitor</code> loops fire per replica; <code>best_price</code>, kill switch and daily-loss counter live in memory.</td><td><span class="tag t-amber">high</span></td></tr>
+    <tr><td>One user's setting affects everyone</td><td>No <code>account</code>/tenant boundary; <code>Settings</code> is a process global refreshed through <code>os.environ</code>.</td><td><span class="tag t-amber">high</span></td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <strong>The one-line answer.</strong> Split the <em>what</em> (business logic) from the <em>how</em> (transport) behind a versioned contract, make the order path a durable saga with an idempotency key, move untrusted model-authored code into a worker that cannot see exchange keys, and run 2–N stateless replicas.
+</div>
+
+<h3>What stays true (non-negotiables)</h3>
+<div class="grid2">
+  <div class="card"><h4>Exchange is the source of truth</h4><p>Our position and PnL views are derived projections. They are rebuilt from events and a REST reconciliation on reconnect — never trusted over the exchange.</p></div>
+  <div class="card"><h4>Every mutation is idempotent and journaled</h4><p>The <code>clientId</code> mechanism already exists. We promote it from a nice detail to the core of the order path.</p></div>
+  <div class="card"><h4>"Never say I can't" stays a product rule</h4><p>Guard rails return an adjusted plan, never a flat refusal. That is a product decision, and it survives the redesign.</p></div>
+  <div class="card"><h4>Offline-first and pure-Python stay</h4><p><code>DRY_RUN</code> default, tests that run without network, and the Termux/Android profile are supported deployment profiles — not accidents of the dependency list.</p></div>
+</div>
+
+<!-- ================================================================ -->
+<h2 id="now"><span class="num">02</span>Where the system is today</h2>
+<p class="lead">One container, one mutable object graph. Every interface calls the same <code>Agent</code>, which owns the exchange client, database, ledger, tool registry and monitor loops.</p>
+
+<figure>
+<svg viewBox="0 0 1060 470" role="img" aria-label="Current single-process topology">
+  <defs>
+    <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
+  </defs>
+
+  <!-- channels left -->
+  <rect x="10" y="40" width="118" height="34" rx="8" class="node node-teal"/><text x="69" y="61" text-anchor="middle" class="sub-lbl">Telegram</text>
+  <rect x="10" y="84" width="118" height="34" rx="8" class="node node-teal"/><text x="69" y="105" text-anchor="middle" class="sub-lbl">Slack</text>
+  <rect x="10" y="128" width="118" height="34" rx="8" class="node node-teal"/><text x="69" y="149" text-anchor="middle" class="sub-lbl">Android HTTP/WS</text>
+  <rect x="10" y="172" width="118" height="34" rx="8" class="node node-teal"/><text x="69" y="193" text-anchor="middle" class="sub-lbl">CLI · OpenAI API</text>
+
+  <!-- one process -->
+  <rect x="160" y="20" width="740" height="400" rx="16" fill="none" stroke="#2d3644" stroke-width="1.4" stroke-dasharray="6 6"/>
+  <text x="178" y="46" class="sub-lbl mono">python -m bitunix_agent  —  ONE PROCESS</text>
+
+  <!-- interfaces -->
+  <rect x="185" y="62" width="690" height="46" rx="9" class="node node-teal"/>
+  <text x="530" y="81" text-anchor="middle" class="lbl">interfaces/</text>
+  <text x="530" y="97" text-anchor="middle" class="sub-lbl">telegram_bot · slack_bot · http_api (+ ws) · openai-compat</text>
+  <line x1="530" y1="108" x2="530" y2="126" class="edge" marker-end="url(#a1)"/>
+
+  <!-- agent core -->
+  <rect x="185" y="128" width="690" height="58" rx="9" class="node node-blue"/>
+  <text x="530" y="148" text-anchor="middle" class="lbl">agent/core.py — the one Agent singleton</text>
+  <text x="530" y="165" text-anchor="middle" class="sub-lbl">system prompt · tool-calling loop · per-chat asyncio.Lock · notifier fan-out</text>
+
+  <!-- engine -->
+  <line x1="530" y1="186" x2="530" y2="206" class="edge" marker-end="url(#a1)"/>
+  <rect x="185" y="208" width="330" height="56" rx="9" class="node node-amber"/>
+  <text x="350" y="228" text-anchor="middle" class="lbl">engine/</text>
+  <text x="350" y="245" text-anchor="middle" class="sub-lbl">trading · risk (in-memory state) · monitor (5 loops)</text>
+
+  <rect x="530" y="208" width="345" height="56" rx="9" class="node node-amber"/>
+  <text x="702" y="228" text-anchor="middle" class="lbl">extensions/</text>
+  <text x="702" y="245" text-anchor="middle" class="sub-lbl">custom tools · skills · MCP · run_shell · git</text>
+
+  <!-- tools -->
+  <line x1="350" y1="264" x2="350" y2="284" class="edge" marker-end="url(#a1)"/>
+  <line x1="702" y1="264" x2="702" y2="284" class="edge" marker-end="url(#a1)"/>
+  <rect x="185" y="286" width="690" height="44" rx="9" class="node node-purple"/>
+  <text x="530" y="304" text-anchor="middle" class="lbl">ToolExecutor — confirmation gate · journal · error → hint → retry</text>
+  <text x="530" y="320" text-anchor="middle" class="sub-lbl">35 api_* tools (generated from docs) · smart tools · finance tools</text>
+
+  <!-- exchange + storage -->
+  <line x1="330" y1="330" x2="330" y2="352" class="edge" marker-end="url(#a1)"/>
+  <line x1="700" y1="330" x2="700" y2="352" class="edge" marker-end="url(#a1)"/>
+  <rect x="185" y="354" width="320" height="52" rx="9" class="node node-green"/>
+  <text x="345" y="374" text-anchor="middle" class="lbl">exchange/</text>
+  <text x="345" y="390" text-anchor="middle" class="sub-lbl">rest (rate-limit, signing) · ws (5 msg/s, 300 ch)</text>
+
+  <rect x="520" y="354" width="355" height="52" rx="9" class="node node-green"/>
+  <text x="697" y="374" text-anchor="middle" class="lbl">storage/ · finance/</text>
+  <text x="697" y="390" text-anchor="middle" class="sub-lbl">SQLite file or Postgres · double-entry ledger</text>
+
+  <!-- right side annotations -->
+  <rect x="935" y="120" width="112" height="42" rx="8" class="node node-red"/>
+  <text x="991" y="138" text-anchor="middle" class="sub-lbl">keys in env</text>
+  <text x="991" y="152" text-anchor="middle" class="sub-lbl">same process</text>
+  <line x1="875" y1="240" x2="935" y2="150" class="edge edge-red edge-dash" marker-end="url(#a1)"/>
+
+  <rect x="935" y="300" width="112" height="42" rx="8" class="node node-red"/>
+  <text x="991" y="318" text-anchor="middle" class="sub-lbl">Bitunix</text>
+  <text x="991" y="332" text-anchor="middle" class="sub-lbl">REST + WS</text>
+  <line x1="505" y1="378" x2="935" y2="330" class="edge edge-green" marker-end="url(#a1)"/>
+</svg>
+<figcaption>Current topology: all channels, state and untrusted code share one address space. The red annotations are the two risks the redesign removes first.</figcaption>
+</figure>
+
+<h3>Coupling hot spots found in the code</h3>
+<table>
+  <thead><tr><th>#</th><th>Observation (evidence)</th><th>Why it bites</th></tr></thead>
+  <tbody>
+    <tr><td>C1</td><td><code>Agent.__init__</code> builds REST, WS, engine, DB, finance, tools, MCP, executor, monitor — ~15 collaborators. Interfaces call <code>agent.chat()</code> directly.</td><td>No seam for a queue, a second replica, or a test double between channel and brain.</td></tr>
+    <tr><td>C2</td><td>Kill switch and realised-today live in <code>RiskManager</code> fields; confirmations are rows with a 600 s TTL only one process sees.</td><td>A redeploy mid-trail silently stops trailing; two replicas each fire the same alert.</td></tr>
+    <tr><td>C3</td><td>Five unconditional poll loops in <code>Monitor.start()</code>; alerts re-read every 5 s, trailing every 1 s.</td><td>O(rules) idle cost even when nothing is due; duplicate side effects at N replicas.</td></tr>
+    <tr><td>C4</td><td><code>chat_id</code> is the only identity; the first person who messages the bot becomes its owner.</td><td>One user's risk setting or leverage change is global.</td></tr>
+    <tr><td>C5</td><td><code>create_tool</code> writes and imports Python; <code>run_shell</code>/<code>git_*</code> operate on the agent's own source — in the process holding the keys.</td><td>A prompt-injected model can exfiltrate keys or place orders. Highest-severity risk today.</td></tr>
+    <tr><td>C6</td><td>Mutating tools run via <code>asyncio.gather</code>; the only gate is an in-process confirmation.</td><td>Two orders can race on the same position; a crash between confirm and send loses the intent.</td></tr>
+    <tr><td>C7</td><td>One bearer token for everything — including <code>/v1/tools/run_shell</code>; the OpenAI-compatible route accepts the same token.</td><td>One secret compromise = remote code execution + trading.</td></tr>
+    <tr><td>C8</td><td><code>Settings</code> is a process global refreshed by mutating <code>os.environ</code>.</td><td>Replicas disagree; a chat <code>set</code> is invisible until restart.</td></tr>
+    <tr><td>C9</td><td>One SQLite/Postgres schema for trading data and finance ledger; sync driver called from async code.</td><td>Event loop stalls under DB latency; no isolation; no migration tooling.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <strong>What is genuinely good and must not be lost:</strong> the generated exchange contract with a docs-drift test (<code>test_spec_vs_docs.py</code>), exact signing and validation, the double-entry ledger with integer minor units and reversal-not-edit, the adjusted-plan risk policy, and the correct WS protocol details (5 msg/s throttle, 300-channel sharding).
+</div>
+
+<!-- ================================================================ -->
+<h2 id="target"><span class="num">03</span>Target architecture</h2>
+<p class="lead">A modular monolith with two forced splits: an <strong>executor</strong> worker for untrusted code, and a <strong>market-data</strong> ingestor for WebSocket fan-out. Everything else scales horizontally without holding required in-memory state.</p>
+
+<figure>
+<svg viewBox="0 0 1060 560" role="img" aria-label="Target container topology">
+  <defs>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
+    <marker id="a2g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow-green"/></marker>
+  </defs>
+
+  <!-- channels -->
+  <rect x="10" y="70" width="118" height="34" rx="8" class="node node-teal"/><text x="69" y="91" text-anchor="middle" class="sub-lbl">Telegram</text>
+  <rect x="10" y="114" width="118" height="34" rx="8" class="node node-teal"/><text x="69" y="135" text-anchor="middle" class="sub-lbl">Slack</text>
+  <rect x="10" y="158" width="118" height="34" rx="8" class="node node-teal"/><text x="69" y="179" text-anchor="middle" class="sub-lbl">Android / WS</text>
+  <rect x="10" y="202" width="118" height="34" rx="8" class="node node-teal"/><text x="69" y="223" text-anchor="middle" class="sub-lbl">OpenAI-compat</text>
+
+  <!-- gateway -->
+  <rect x="160" y="95" width="180" height="120" rx="12" class="node node-blue"/>
+  <text x="250" y="122" text-anchor="middle" class="lbl">API GATEWAY</text>
+  <text x="250" y="142" text-anchor="middle" class="sub-lbl">authn · scopes</text>
+  <text x="250" y="159" text-anchor="middle" class="sub-lbl">rate limit · quotas</text>
+  <text x="250" y="176" text-anchor="middle" class="sub-lbl">resolve (principal, account)</text>
+  <text x="250" y="193" text-anchor="middle" class="sub-lbl">audit attribution</text>
+  <line x1="128" y1="120" x2="159" y2="140" class="edge" marker-end="url(#a2)"/>
+  <line x1="128" y1="170" x2="159" y2="170" class="edge" marker-end="url(#a2)"/>
+
+  <!-- core monolith -->
+  <rect x="375" y="55" width="360" height="205" rx="14" class="node node-blue"/>
+  <text x="555" y="82" text-anchor="middle" class="lbl">CORE MONOLITH</text>
+  <text x="555" y="99" text-anchor="middle" class="sub-lbl">stateless · 2–N replicas · one deployable</text>
+  <rect x="393" y="114" width="158" height="40" rx="7" class="node"/><text x="472" y="131" text-anchor="middle" class="sub-lbl">chat-orchestrator</text><text x="472" y="145" text-anchor="middle" class="sub-lbl">tool-gateway</text>
+  <rect x="559" y="114" width="158" height="40" rx="7" class="node"/><text x="638" y="131" text-anchor="middle" class="sub-lbl">order-service</text><text x="638" y="145" text-anchor="middle" class="sub-lbl">risk · ledger</text>
+  <rect x="393" y="162" width="158" height="40" rx="7" class="node"/><text x="472" y="179" text-anchor="middle" class="sub-lbl">accounts / identity</text><text x="472" y="193" text-anchor="middle" class="sub-lbl">journal / audit</text>
+  <rect x="559" y="162" width="158" height="40" rx="7" class="node"/><text x="638" y="179" text-anchor="middle" class="sub-lbl">alert / schedule</text><text x="638" y="193" text-anchor="middle" class="sub-lbl">channel adapters</text>
+  <rect x="393" y="212" width="324" height="34" rx="7" class="node node-amber"/><text x="555" y="233" text-anchor="middle" class="sub-lbl">leased workers (scheduler · guard · reconciler) — no in-memory state</text>
+  <line x1="340" y1="155" x2="374" y2="155" class="edge" marker-end="url(#a2)"/>
+
+  <!-- executor -->
+  <rect x="375" y="330" width="175" height="115" rx="12" class="node node-red"/>
+  <text x="462" y="357" text-anchor="middle" class="lbl">EXECUTOR WORKER</text>
+  <text x="462" y="376" text-anchor="middle" class="sub-lbl">untrusted code only</text>
+  <text x="462" y="393" text-anchor="middle" class="sub-lbl">run_shell · git · custom tools</text>
+  <text x="462" y="410" text-anchor="middle" class="sub-lbl">CPU / mem / time limits</text>
+  <text x="462" y="427" text-anchor="middle" class="sub-lbl">egress allowlist · NO KEYS</text>
+  <line x1="462" y1="260" x2="462" y2="329" class="edge edge-dash" marker-end="url(#a2)"/>
+  <text x="472" y="298" class="sub-lbl">job protocol (capability token)</text>
+
+  <!-- market data -->
+  <rect x="580" y="330" width="175" height="115" rx="12" class="node node-teal"/>
+  <text x="667" y="357" text-anchor="middle" class="lbl">MARKET-DATA</text>
+  <text x="667" y="376" text-anchor="middle" class="sub-lbl">WS shards (300 ch each)</text>
+  <text x="667" y="393" text-anchor="middle" class="sub-lbl">normalised tick stream</text>
+  <text x="667" y="410" text-anchor="middle" class="sub-lbl">private channels: leader</text>
+  <text x="667" y="427" text-anchor="middle" class="sub-lbl">reconnect + reconcile</text>
+  <line x1="667" y1="260" x2="667" y2="329" class="edge edge-dash" marker-end="url(#a2)"/>
+  <text x="677" y="298" class="sub-lbl">ticks → Redis stream</text>
+
+  <!-- stores -->
+  <rect x="800" y="330" width="110" height="56" rx="10" class="node node-green"/>
+  <text x="855" y="353" text-anchor="middle" class="sub-lbl">POSTGRES</text>
+  <text x="855" y="369" text-anchor="middle" class="sub-lbl">system of record</text>
+  <rect x="925" y="330" width="110" height="56" rx="10" class="node node-green"/>
+  <text x="980" y="353" text-anchor="middle" class="sub-lbl">REDIS</text>
+  <text x="980" y="369" text-anchor="middle" class="sub-lbl">cache · streams · locks</text>
+  <line x1="735" y1="300" x2="840" y2="330" class="edge" marker-end="url(#a2)"/>
+  <line x1="700" y1="300" x2="960" y2="330" class="edge edge-dash" marker-end="url(#a2)"/>
+  <line x1="770" y1="388" x2="799" y2="370" class="edge" marker-end="url(#a2)"/>
+  <line x1="770" y1="410" x2="924" y2="380" class="edge" marker-end="url(#a2)"/>
+
+  <!-- bitunix -->
+  <rect x="880" y="160" width="155" height="52" rx="10" class="node node-green"/>
+  <text x="957" y="182" text-anchor="middle" class="lbl">Bitunix</text>
+  <text x="957" y="198" text-anchor="middle" class="sub-lbl">REST · public + private WS</text>
+  <line x1="735" y1="210" x2="879" y2="190" class="edge edge-green" marker-end="url(#a2g)"/>
+  <text x="760" y="176" class="sub-lbl">REST (signed, per-account)</text>
+  <line x1="667" y1="329" x2="900" y2="212" class="edge edge-green" marker-end="url(#a2g)"/>
+  <text x="720" y="272" class="sub-lbl">WS</text>
+</svg>
+<figcaption>Target containers. The core holds no required in-memory state and never imports <code>extensions</code>; the executor holds no secrets; market-data is the only process with a public WebSocket fan-out.</figcaption>
+</figure>
+
+<h3>Module boundaries inside the monolith</h3>
+<figure>
+<svg viewBox="0 0 1060 250" role="img" aria-label="Module dependency direction">
+  <defs>
+    <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
+  </defs>
+  <rect x="30" y="20" width="1000" height="44" rx="9" class="node node-teal"/>
+  <text x="530" y="40" text-anchor="middle" class="lbl">interfaces/  —  telegram · slack · http_api · openai_compat · cli</text>
+  <text x="530" y="56" text-anchor="middle" class="sub-lbl">may import application/ only</text>
+  <line x1="530" y1="64" x2="530" y2="82" class="edge" marker-end="url(#a3)"/>
+
+  <rect x="30" y="84" width="1000" height="44" rx="9" class="node node-blue"/>
+  <text x="530" y="104" text-anchor="middle" class="lbl">application/  —  chat · tool_gateway · order_service · alert · schedule</text>
+  <text x="530" y="120" text-anchor="middle" class="sub-lbl">only order_service may call a mutating exchange endpoint</text>
+  <line x1="530" y1="128" x2="530" y2="146" class="edge" marker-end="url(#a3)"/>
+
+  <rect x="30" y="148" width="1000" height="44" rx="9" class="node node-purple"/>
+  <text x="530" y="168" text-anchor="middle" class="lbl">domain/  —  accounts · positions · risk_policy · ledger · market_model · confirmations</text>
+  <text x="530" y="184" text-anchor="middle" class="sub-lbl">pure; imports nothing from infrastructure (ports are protocols)</text>
+  <line x1="530" y1="192" x2="530" y2="210" class="edge" marker-end="url(#a3)"/>
+
+  <rect x="30" y="212" width="1000" height="30" rx="8" class="node node-green"/>
+  <text x="530" y="232" text-anchor="middle" class="sub-lbl">infrastructure/  —  exchange (rest · ws) · repositories · cache · bus        |        extensions/ → executor only</text>
+</svg>
+<figcaption>Dependency direction is enforced by an import-linter rule in CI, not by convention. <code>extensions</code> is not importable by the core image at all.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Why not microservices now</th><th>What we give up by staying a monolith</th></tr></thead>
+  <tbody>
+    <tr><td>The bounded contexts (exchange, trading, finance, identity, extensions) are real, but the interfaces between them are still moving and the team is small. A monolith with enforced module boundaries is reversible; a microservice split is not.</td><td>The shared database is the coordination point and the blast radius. We accept that, because the two boundaries that are <em>forced</em> today — trust and market-data fan-out — are split out.</td></tr>
+  </tbody>
+</table>
+
+<!-- ================================================================ -->
+<h2 id="order"><span class="num">04</span>The order path (get this right first)</h2>
+<p class="lead">Every mutating exchange call becomes an <code>OrderIntent</code> created before the call. The idempotency key is minted server-side and used as the exchange <code>clientId</code>. A timeout is a state, not a retry.</p>
+
+<figure>
+<svg viewBox="0 0 1060 260" role="img" aria-label="OrderIntent state machine">
+  <defs>
+    <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
+    <marker id="a4r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow-red"/></marker>
+  </defs>
+
+  <rect x="20" y="90" width="140" height="48" rx="24" class="node node-blue"/>
+  <text x="90" y="112" text-anchor="middle" class="lbl">REQUESTED</text>
+  <text x="90" y="127" text-anchor="middle" class="sub-lbl">intent + idem key</text>
+  <line x1="160" y1="114" x2="210" y2="114" class="edge" marker-end="url(#a4)"/>
+  <text x="185" y="106" text-anchor="middle" class="sub-lbl">confirm</text>
+
+  <rect x="212" y="90" width="140" height="48" rx="24" class="node node-blue"/>
+  <text x="282" y="112" text-anchor="middle" class="lbl">CONFIRMED</text>
+  <text x="282" y="127" text-anchor="middle" class="sub-lbl">principal bound</text>
+  <line x1="352" y1="114" x2="402" y2="114" class="edge" marker-end="url(#a4)"/>
+  <text x="377" y="106" text-anchor="middle" class="sub-lbl">submit</text>
+
+  <rect x="404" y="90" width="150" height="48" rx="24" class="node node-blue"/>
+  <text x="479" y="112" text-anchor="middle" class="lbl">SUBMITTED</text>
+  <text x="479" y="127" text-anchor="middle" class="sub-lbl">clientId = key</text>
+  <line x1="554" y1="114" x2="604" y2="114" class="edge" marker-end="url(#a4)"/>
+  <text x="579" y="106" text-anchor="middle" class="sub-lbl">accepted</text>
+
+  <rect x="606" y="90" width="160" height="48" rx="24" class="node node-blue"/>
+  <text x="686" y="112" text-anchor="middle" class="lbl">ACKNOWLEDGED</text>
+  <text x="686" y="127" text-anchor="middle" class="sub-lbl">wait for fill</text>
+  <line x1="766" y1="114" x2="816" y2="114" class="edge" marker-end="url(#a4)"/>
+  <text x="791" y="106" text-anchor="middle" class="sub-lbl">fill</text>
+
+  <rect x="818" y="90" width="130" height="48" rx="24" class="node node-green"/>
+  <text x="883" y="112" text-anchor="middle" class="lbl">FILLED</text>
+  <text x="883" y="127" text-anchor="middle" class="sub-lbl">append Fill event</text>
+
+  <!-- reject branch -->
+  <line x1="479" y1="140" x2="479" y2="182" class="edge edge-red" marker-end="url(#a4r)"/>
+  <text x="489" y="165" class="sub-lbl">explicit reject</text>
+  <rect x="414" y="184" width="130" height="42" rx="8" class="node node-red"/>
+  <text x="479" y="203" text-anchor="middle" class="lbl">REJECTED</text>
+  <text x="479" y="217" text-anchor="middle" class="sub-lbl">hint, no retry</text>
+
+  <!-- unknown -->
+  <line x1="686" y1="140" x2="686" y2="182" class="edge edge-amber" marker-end="url(#a4)"/>
+  <text x="696" y="165" class="sub-lbl">timeout / 5xx</text>
+  <rect x="606" y="184" width="160" height="42" rx="8" class="node node-amber"/>
+  <text x="686" y="203" text-anchor="middle" class="lbl">UNKNOWN</text>
+  <text x="686" y="217" text-anchor="middle" class="sub-lbl">never re-sent</text>
+  <line x1="766" y1="205" x2="815" y2="205" class="edge" marker-end="url(#a4)"/>
+  <text x="790" y="197" text-anchor="middle" class="sub-lbl">reconcile</text>
+  <rect x="818" y="184" width="180" height="42" rx="8" class="node node-amber"/>
+  <text x="908" y="203" text-anchor="middle" class="sub-lbl">query by clientId → resolve</text>
+  <text x="908" y="217" text-anchor="middle" class="sub-lbl">escalate after budget</text>
+
+  <!-- note -->
+  <rect x="20" y="184" width="330" height="42" rx="8" class="node"/>
+  <text x="185" y="202" text-anchor="middle" class="sub-lbl">per-account lock serialises mutating tools</text>
+  <text x="185" y="217" text-anchor="middle" class="sub-lbl">read-only tools stay parallel</text>
+</svg>
+<figcaption>The intent state machine. <code>UNKNOWN</code> is a first-class state: it is reconciled by querying the exchange by <code>clientId</code>, and it is never retried blindly.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Rule</th><th>What it buys</th></tr></thead>
+  <tbody>
+    <tr><td><strong>One writer per account</strong> — serialise mutating tools with a row lock; read-only tools stay parallel.</td><td>Two orders in one model turn cannot race on the same position; the LLM still gets parallelism where it is safe.</td></tr>
+    <tr><td><strong>Idempotency key minted by us</strong>, stored with the intent, used as the exchange <code>clientId</code>.</td><td>The exchange itself deduplicates; a replay after a crash is a no-op, not a second order.</td></tr>
+    <tr><td><strong>Confirmation lives outside the LLM loop</strong> — a persisted, single-use row bound to the principal that was asked.</td><td>A model cannot self-confirm; a restart keeps the question alive; cross-principal confirm is refused.</td></tr>
+    <tr><td><strong>Reconciler</strong> queries by <code>clientId</code>, applies fill or reject, escalates after a budget.</td><td>No silent loss; an operator is paged before the user notices.</td></tr>
+  </tbody>
+</table>
+
+<!-- ================================================================ -->
+<h2 id="state"><span class="num">05</span>State ownership — what moves out of memory</h2>
+<p class="lead">Anything that must survive a restart or be correct with two replicas is a row, not a field.</p>
+
+<table>
+  <thead><tr><th>State</th><th>Today</th><th>Target</th></tr></thead>
+  <tbody>
+    <tr><td>Kill switch, realised-today, day rollover</td><td><code>RiskManager</code> fields</td><td><code>risk_state</code> row per account, optimistic version, rebuilt on boot; kill switch is an audited command</td></tr>
+    <tr><td>Pending confirmations</td><td>DB row, single-process visibility</td><td>DB row + <code>confirmed_by</code>, <code>confirmed_at</code>, <code>idempotency_key</code>; safe under N replicas</td></tr>
+    <tr><td>Trailing / auto-guard best price</td><td><code>trailing</code> table read by an in-process 1 s loop</td><td>Same table, advanced by a leased worker with <code>FOR UPDATE SKIP LOCKED</code>; monotonic CAS</td></tr>
+    <tr><td>Alerts / schedules due</td><td>in-process poll</td><td>due-index in DB + leased execution (<code>run_lease(rule_id, period)</code>)</td></tr>
+    <tr><td>Settings</td><td><code>os.environ</code> mutation</td><td><code>settings</code> table, versioned per account, cached with TTL; env is bootstrap only</td></tr>
+    <tr><td>Tool registry / skills / custom tools</td><td>process memory, hot-loaded</td><td>registry is DB rows; core loads <em>descriptors</em>; executor runs <em>code</em></td></tr>
+    <tr><td>Market ticks</td><td>in <code>BitunixWS</code> dicts</td><td>Redis stream + a query API; core reads projections</td></tr>
+  </tbody>
+</table>
+
+<!-- ================================================================ -->
+<h2 id="runtime"><span class="num">06</span>Runtime, reliability and failure modes</h2>
+
+<table>
+  <thead><tr><th>Process</th><th>Replicas</th><th>Holds</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><code>core</code></td><td>2–N</td><td>Postgres, Redis, exchange REST</td><td>Stateless; graceful drain on SIGTERM — finish in-flight turns, release leases.</td></tr>
+    <tr><td><code>market-data</code></td><td>1 per WS shard</td><td>exchange WS</td><td>300-channel budget per connection; a single elected leader owns private channels.</td></tr>
+    <tr><td><code>executor</code></td><td>1–N</td><td><strong>no secrets</strong></td><td>Runs shell/git/generated tools. Egress allowlist, no exchange host.</td></tr>
+    <tr><td><code>migrate</code> (job)</td><td>1</td><td>DB</td><td>Forward-only, gated by CI; never bundled with a behaviour change.</td></tr>
+  </tbody>
+</table>
+
+<table>
+  <thead><tr><th>Failure</th><th>Response</th></tr></thead>
+  <tbody>
+    <tr><td>Exchange REST timeout on a mutating call</td><td>Intent → <code>UNKNOWN</code>. Do not resend. Reconcile by <code>clientId</code>; if still unknown after budget, alert and pause auto-trading for that key.</td></tr>
+    <tr><td>Private WS disconnect</td><td>Re-login, re-subscribe, then a REST reconciliation pass emits a <code>reconciled</code> event; consumers replace state wholesale.</td></tr>
+    <tr><td>Public WS disconnect</td><td>Reconnect with backoff per shard; projections are marked stale until a snapshot arrives.</td></tr>
+    <tr><td>Core replica crash mid-turn</td><td>Tool calls are journaled <em>before</em> execution; the turn is re-driven from the last journaled step. Confirmations survive.</td></tr>
+    <tr><td>Redis down</td><td>Degrade to DB-backed cache; single-flight locks fall back to Postgres advisory locks.</td></tr>
+    <tr><td>LLM provider down / rate-limited</td><td>Existing auto-model failover stays; move the model-choice table to the gateway so replicas agree.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout">
+  <strong>Observability — what pages a human.</strong> Any intent <code>UNKNOWN</code> &gt; 60 s · reconcile queue non-empty for 5 min · private WS down &gt; 30 s · duplicate <code>clientId</code> observed · kill switch toggled. One trace per chat turn and per order intent; <code>trace_id</code> on the journal row.
+</div>
+
+<!-- ================================================================ -->
+<h2 id="security"><span class="num">07</span>Security — trust zones and scopes</h2>
+<p class="lead">The model's output is untrusted input. The tool schema is the only contract; the executor is the only place model-authored code runs, and it cannot see a key.</p>
+
+<figure>
+<svg viewBox="0 0 1060 250" role="img" aria-label="Trust zones">
+  <defs>
+    <marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="arrow"/></marker>
+  </defs>
+  <rect x="15" y="30" width="180" height="180" rx="12" class="node node-teal"/>
+  <text x="105" y="55" text-anchor="middle" class="lbl">Z0 · untrusted input</text>
+  <text x="105" y="78" text-anchor="middle" class="sub-lbl">user text</text>
+  <text x="105" y="95" text-anchor="middle" class="sub-lbl">model output</text>
+  <text x="105" y="112" text-anchor="middle" class="sub-lbl">prompt injection</text>
+  <text x="105" y="140" text-anchor="middle" class="sub-lbl" style="fill:#ff8b84">never trusted</text>
+  <line x1="195" y1="120" x2="232" y2="120" class="edge" marker-end="url(#a5)"/>
+
+  <rect x="235" y="30" width="180" height="180" rx="12" class="node node-blue"/>
+  <text x="325" y="55" text-anchor="middle" class="lbl">Z1 · EDGE</text>
+  <text x="325" y="78" text-anchor="middle" class="sub-lbl">authn · scopes</text>
+  <text x="325" y="95" text-anchor="middle" class="sub-lbl">rate limit · size limits</text>
+  <text x="325" y="112" text-anchor="middle" class="sub-lbl">schema validation</text>
+  <text x="325" y="129" text-anchor="middle" class="sub-lbl">audit attribution</text>
+  <line x1="415" y1="120" x2="452" y2="120" class="edge" marker-end="url(#a5)"/>
+
+  <rect x="455" y="30" width="200" height="180" rx="12" class="node node-green"/>
+  <text x="555" y="55" text-anchor="middle" class="lbl">Z2 · CORE</text>
+  <text x="555" y="78" text-anchor="middle" class="sub-lbl">business logic</text>
+  <text x="555" y="95" text-anchor="middle" class="sub-lbl">holds exchange keys</text>
+  <text x="555" y="112" text-anchor="middle" class="sub-lbl">never executes</text>
+  <text x="555" y="129" text-anchor="middle" class="sub-lbl">model-authored code</text>
+  <line x1="655" y1="120" x2="692" y2="120" class="edge edge-dash" marker-end="url(#a5)"/>
+  <text x="673" y="112" text-anchor="middle" class="sub-lbl">job</text>
+
+  <rect x="695" y="30" width="170" height="180" rx="12" class="node node-red"/>
+  <text x="780" y="55" text-anchor="middle" class="lbl">Z3 · EXECUTOR</text>
+  <text x="780" y="78" text-anchor="middle" class="sub-lbl">untrusted code</text>
+  <text x="780" y="95" text-anchor="middle" class="sub-lbl">no secrets</text>
+  <text x="780" y="112" text-anchor="middle" class="sub-lbl">capability token</text>
+  <text x="780" y="129" text-anchor="middle" class="sub-lbl">egress allowlist</text>
+  <text x="780" y="146" text-anchor="middle" class="sub-lbl">CPU/mem/time</text>
+
+  <rect x="895" y="30" width="150" height="180" rx="12" class="node node-purple"/>
+  <text x="970" y="55" text-anchor="middle" class="lbl">Z4 · DATA</text>
+  <text x="970" y="78" text-anchor="middle" class="sub-lbl">Postgres / Redis</text>
+  <text x="970" y="95" text-anchor="middle" class="sub-lbl">encrypted at rest</text>
+  <text x="970" y="112" text-anchor="middle" class="sub-lbl">per-env creds</text>
+  <text x="970" y="129" text-anchor="middle" class="sub-lbl">RLS backstop</text>
+  <line x1="865" y1="150" x2="894" y2="150" class="edge edge-dash" marker-end="url(#a5)"/>
+</svg>
+<figcaption>Trust zones. Z3 runs with a short-lived, single-purpose capability token and an egress allowlist that does not include the exchange host.</figcaption>
+</figure>
+
+<h3>Scopes, not a single token</h3>
+<table>
+  <thead><tr><th>Scope</th><th>Allows</th></tr></thead>
+  <tbody>
+    <tr><td><code>chat</code></td><td><code>/v1/chat</code>, <code>/v1/stream</code> read. The OpenAI-compatible endpoint gets this only.</td></tr>
+    <tr><td><code>trade</code></td><td>Mutating trade tools, <code>/v1/confirm</code>.</td></tr>
+    <tr><td><code>finance</code></td><td>Finance endpoints.</td></tr>
+    <tr><td><code>admin</code></td><td>Settings, MCP, custom tools, restart.</td></tr>
+    <tr><td><code>exec</code></td><td><code>run_shell</code>, <code>git_*</code>, <code>create_tool</code> (executor). Never the default.</td></tr>
+  </tbody>
+</table>
+
+<p>Secrets are write-only (masked on read, never returned by <code>get_settings</code>), envelope-encrypted with a KMS key. The kill switch is a first-class, audited, persisted command with an out-of-band path that does not depend on the LLM being healthy.</p>
+
+<!-- ================================================================ -->
+<h2 id="adr"><span class="num">08</span>Architecture decisions (ADRs)</h2>
+<p class="lead">Full text in <code>ADR/</code>. Each decision names what we give up.</p>
+
+<table>
+  <thead><tr><th>ADR</th><th>Decision</th><th>Trade-off accepted</th></tr></thead>
+  <tbody>
+    <tr><td><a href="ADR/ADR-001-modular-monolith.md">001</a></td><td>Modular monolith + two forced splits (executor, market-data)</td><td>One shared DB is a coordination point and blast radius; accepted to avoid operating five services with a small team. Reversible via import rules.</td></tr>
+    <tr><td><a href="ADR/ADR-002-order-intent-saga.md">002</a></td><td>Order path is a durable saga with <code>clientId</code> idempotency and an <code>UNKNOWN</code> state</td><td>More states and a reconciler to build; in exchange, no duplicate orders after a crash or timeout.</td></tr>
+    <tr><td><a href="ADR/ADR-003-settings-as-data.md">003</a></td><td>Settings and risk state are data per account; env is bootstrap only</td><td>A settings store, cache invalidation and a migration from <code>os.environ</code>.</td></tr>
+    <tr><td><a href="ADR/ADR-004-extension-sandbox.md">004</a></td><td>Untrusted code runs in an executor worker with no secrets</td><td>A second deployable and a job protocol; custom tools get slower and must be stateless.</td></tr>
+    <tr><td><a href="ADR/ADR-005-leased-scheduling.md">005</a></td><td>Scheduling runs under leases, not in-process poll loops</td><td>Lease bookkeeping; a crashed worker's lease expires before another runs it (bounded staleness).</td></tr>
+    <tr><td><a href="ADR/ADR-006-storage-roles.md">006</a></td><td>Postgres is system of record; Redis is cache only; SQLite stays for local profile</td><td>Two stores to operate (Redis is degradable); replace the SQL translation layer with repositories + migrator.</td></tr>
+    <tr><td><a href="ADR/ADR-007-identity-accounts.md">007</a></td><td>Identity is <code>(principal, account)</code>, not a bare <code>chat_id</code></td><td>A data-model migration and backfill; one extra cached lookup at the edge.</td></tr>
+  </tbody>
+</table>
+
+<!-- ================================================================ -->
+<h2 id="plan"><span class="num">09</span>Long-term development plan</h2>
+<p class="lead">Three tracks in parallel — platform, product, quality. Each phase has an exit criterion demonstrated in staging; the next phase does not start until it is met.</p>
+
+<figure>
+<svg viewBox="0 0 1060 400" role="img" aria-label="Phase sequencing">
+  <defs>
+    <pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="8" stroke="#3a4556" stroke-width="3"/></pattern>
+  </defs>
+  <g class="sub-lbl">
+    <text x="150" y="20">weeks</text>
+    <text x="300" y="20">4</text><text x="400" y="20">8</text><text x="500" y="20">12</text><text x="600" y="20">16</text><text x="700" y="20">20</text><text x="800" y="20">24</text><text x="900" y="20">28</text><text x="990" y="20">30</text>
+  </g>
+  <g stroke="#2d3644" stroke-width="1">
+    <line x1="300" y1="28" x2="300" y2="380"/><line x1="400" y1="28" x2="400" y2="380"/><line x1="500" y1="28" x2="500" y2="380"/><line x1="600" y1="28" x2="600" y2="380"/><line x1="700" y1="28" x2="700" y2="380"/><line x1="800" y1="28" x2="800" y2="380"/><line x1="900" y1="28" x2="900" y2="380"/><line x1="1000" y1="28" x2="1000" y2="380"/>
+  </g>
+
+  <text x="20" y="58" class="sub-lbl">P0 safe to change</text>
+  <rect x="250" y="44" width="150" height="20" rx="5" fill="#1f6feb" opacity=".75"/>
+  <text x="20" y="98" class="sub-lbl">P1 order path</text>
+  <rect x="350" y="84" width="200" height="20" rx="5" fill="#3fb950" opacity=".75"/>
+  <text x="20" y="138" class="sub-lbl">P2 multi-tenancy</text>
+  <rect x="450" y="124" width="200" height="20" rx="5" fill="#bc8cff" opacity=".75"/>
+  <text x="20" y="178" class="sub-lbl">P3 runtime topology</text>
+  <rect x="550" y="164" width="300" height="20" rx="5" fill="#d29922" opacity=".75"/>
+  <text x="20" y="218" class="sub-lbl">P4 extension sandbox</text>
+  <rect x="650" y="204" width="200" height="20" rx="5" fill="#f85149" opacity=".75"/>
+  <text x="20" y="258" class="sub-lbl">P5 operability</text>
+  <rect x="750" y="244" width="250" height="20" rx="5" fill="#39c5cf" opacity=".75"/>
+  <text x="20" y="298" class="sub-lbl">P6 product (cont.)</text>
+  <rect x="450" y="284" width="550" height="20" rx="5" fill="url(#hatch)" stroke="#3a4556"/>
+
+  <text x="250" y="345" class="sub-lbl">Dependency: P1 needs the P0 seam · P3 needs P1 leases · P4 independent after P0 (parallel pair of hands)</text>
+</svg>
+<figcaption>Phase sequencing. P6 (product) starts once the order log and leased scheduler exist and runs continuously.</figcaption>
+</figure>
+
+<div class="phase"><div class="when">Weeks 1–4</div><div class="what"><h4>P0 — Make it safe to change</h4><p>Application-layer seam; import-linter in CI; token scopes (the OpenAI route becomes chat-only); confirmations persisted and principal-bound; <code>risk_state</code> row; nightly live-contract check.</p></div></div>
+<div class="phase"><div class="when">Weeks 4–10</div><div class="what"><h4>P1 — Order path</h4><p><code>OrderIntent</code> + idempotency key; per-account serialisation; <code>UNKNOWN</code> reconciler; event outbox and projections; shadow mode; chaos test (kill -9 × 100).</p></div></div>
+<div class="phase"><div class="when">Weeks 8–14</div><div class="what"><h4>P2 — Multi-tenancy</h4><p><code>principal</code>/<code>account</code> tables and <code>account_id</code> backfill + RLS; settings/risk/alerts per account; <code>chat_id</code> resolves to an account at the edge; per-account quotas; migrator with upgrade-path test.</p></div></div>
+<div class="phase"><div class="when">Weeks 12–20</div><div class="what"><h4>P3 — Runtime topology</h4><p>Extract <code>market-data</code> ingestor; leased scheduling with <code>FOR UPDATE SKIP LOCKED</code>; remove the five poll loops; graceful shutdown; Redis cache with Postgres fallback.</p></div></div>
+<div class="phase"><div class="when">Weeks 16–24</div><div class="what"><h4>P4 — Extension sandbox</h4><p><code>executor</code> service and job protocol; capability tokens; custom tools as descriptors; red-team suite for prompt-injected shell/git/curl.</p></div></div>
+<div class="phase"><div class="when">Weeks 20–30</div><div class="what"><h4>P5 — Operability &amp; scale hardening</h4><p>Tracing and metrics; load test at 10× year-1 order rate; backup/restore drill (RPO 0 / RTO &lt; 30 s); LLM spend guardrails and circuit breaker.</p></div></div>
+<div class="phase" style="border-bottom:none"><div class="when">From week 10</div><div class="what"><h4>P6 — Product expansion (continuous)</h4><p>Strategies as versioned <code>Schedule + RiskPolicy + tool bundle</code>; backtesting over the event log; portfolio/reporting; a second venue adapter; per-account push fan-out.</p></div></div>
+
+<h3>Team shape (assumption: 4–6 engineers)</h3>
+<div class="grid3">
+  <div class="card"><h4>Trading / order-path pair</h4><p>P1 → P3. Owns <code>domain/trading</code>, reconciler, exchange adapter.</p></div>
+  <div class="card"><h4>Platform pair</h4><p>P0 → P2 → P5. Owns gateway, tenancy, migrations, observability.</p></div>
+  <div class="card"><h4>Extensions / agent pair</h4><p>P0 → P4 → P6. Owns LLM loop, tool gateway, executor.</p></div>
+</div>
+
+<h3>What we are explicitly not doing (and why)</h3>
+<table>
+  <tbody>
+    <tr><td><strong>Not</strong> splitting trading and finance into separate services yet</td><td>They share <code>account_id</code> and a transaction boundary for reporting; the schema separation keeps the option open.</td></tr>
+    <tr><td><strong>Not</strong> event-sourcing everything</td><td>Only the order path and audit are event-sourced; CRUD stays CRUD.</td></tr>
+    <tr><td><strong>Not</strong> replacing the generated exchange layer</td><td>It is the contract. We wrap it; we never fork it.</td></tr>
+    <tr><td><strong>Not</strong> a custom LLM orchestration framework</td><td>The tool loop is ~200 lines and works. Invest in the trust boundary, not the prompt plumbing.</td></tr>
+  </tbody>
+</table>
+
+<!-- ================================================================ -->
+<h2 id="mapping"><span class="num">10</span>Mapping the current code to the target modules</h2>
+<table>
+  <thead><tr><th>Today</th><th>Target module</th><th>Action</th></tr></thead>
+  <tbody>
+    <tr><td><code>exchange/*</code> (spec, rest, ws, signing, validation, errors, rate_limit, symbols)</td><td><code>infrastructure/exchange</code> + <code>domain/market_model</code></td><td>Keep; move under the port interface. Rate limiter becomes per-account and central.</td></tr>
+    <tr><td><code>engine/trading.py</code></td><td><code>application/order_service</code> + <code>domain/position</code></td><td>Split orchestration (saga) from pure computation (rounding, sizing).</td></tr>
+    <tr><td><code>engine/risk.py</code></td><td><code>domain/risk_policy</code> + <code>risk_state</code> row</td><td>Policy stays pure; state moves to the database.</td></tr>
+    <tr><td><code>engine/monitor.py</code> (5 loops)</td><td><code>application/alert_service</code>, <code>schedule_service</code>, <code>guard_service</code></td><td>Loops become leased handlers; no unconditional poll.</td></tr>
+    <tr><td><code>agent/core.py</code> tool loop</td><td><code>application/chat_service</code></td><td>Keep the loop; extract the tool execution seam.</td></tr>
+    <tr><td><code>agent/tools.py</code> <code>ToolExecutor</code></td><td><code>application/tool_gateway</code></td><td>Keep confirmation logic; add scopes, per-account serialisation, outbox.</td></tr>
+    <tr><td><code>agent/llm.py</code></td><td><code>infrastructure/llm</code></td><td>Keep; move the model-choice table to shared config.</td></tr>
+    <tr><td><code>finance/*</code></td><td><code>domain/ledger</code> + <code>application/finance_service</code></td><td>Keep the model; repository per account.</td></tr>
+    <tr><td><code>extensions/*</code></td><td>executor worker</td><td>Move out of the core image; descriptors stay.</td></tr>
+    <tr><td><code>interfaces/*</code></td><td><code>interfaces/*</code> (gateway adapters)</td><td>Thin: authn, resolve <code>(principal, account)</code>, call application.</td></tr>
+    <tr><td><code>storage/db.py</code>, <code>storage/backend.py</code></td><td><code>infrastructure/repositories</code> + migrations</td><td>Replace ad-hoc <code>CREATE TABLE IF NOT EXISTS</code> with a migrator (SQLite bootstrap stays).</td></tr>
+    <tr><td><code>config.py</code>, <code>extensions/store.py</code></td><td><code>platform/config</code> + <code>settings</code> table</td><td>Env is bootstrap only; settings are versioned rows.</td></tr>
+  </tbody>
+</table>
+
+<h3>Definition of done</h3>
+<ul>
+  <li>An order survives <code>kill -9</code> at any point between request and fill with no duplicate and no loss.</li>
+  <li>Two accounts cannot read or mutate each other's state through any channel or API path.</li>
+  <li>The LLM (including a prompt-injected one) cannot reach a secret or an unauthorised tool.</li>
+  <li>Restarting any replica during a trailing stop or a scheduled task changes nothing observable.</li>
+  <li>Adding a second exchange is an adapter + spec test, not a change to the domain.</li>
+  <li>A new engineer can run the full stack locally with one command and read one ADR per module.</li>
+</ul>
+
+<div class="footer">
+  Companion documents in the workspace: <code>ARCHITECTURE.md</code> (full rationale), <code>ROADMAP.md</code> (tickets and exit checks), <code>ADR/ADR-001…007</code> (decision records).<br>
+  Baseline verified on main @ 2ed82ca: 198 passed, 1 skipped, 1 failed (the failing test needs an unsandboxed shell; not an architecture issue).
+</div>
+
+</div>
+</body>
+</html>
