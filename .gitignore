@@ -6,6 +6,7 @@ __pycache__/
 
 # Local quality reports and caches
 .coverage
+.coverage.*
 coverage.xml
 htmlcov/
 .mypy_cache/

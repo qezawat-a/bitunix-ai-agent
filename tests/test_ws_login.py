@@ -202,6 +202,59 @@ async def test_supported_login_ack_shapes(ack):
     assert conn.login_result.is_set()
 
 
+# Payloads below were captured verbatim from wss://fapi.bitunix.com/private/.
+LIVE_CONNECT = {"op": "connect", "data": {"result": True}}
+LIVE_LOGIN_OK = {"op": "login", "data": {"result": True}}
+LIVE_LOGIN_BAD = {
+    "op": "login",
+    "data": {
+        "msg": "invalid params\uff0cAuthorize: Token invalid",
+        "nonce": "M5KfbQoaZFWfZvV9VETSenG7mKOTRbBn",
+        "result": False,
+    },
+}
+
+
+async def test_live_success_ack_shape_is_accepted():
+    # The live endpoint nests the verdict in "data.result" and sends no "code".
+    # Reading only a top-level code made a successful login look rejected.
+    owner = BitunixWS()
+    conn = private_connection(owner)
+    await owner._dispatch(json.dumps(LIVE_CONNECT), conn)
+    assert not conn.logged_in.is_set()  # connect is not a login verdict
+    await owner._dispatch(json.dumps(LIVE_LOGIN_OK), conn)
+    assert conn.logged_in.is_set()
+    assert conn.login_error is None
+    assert conn.login_result.is_set()
+
+
+async def test_live_failure_ack_shape_is_rejected_with_the_exchange_message():
+    owner = BitunixWS()
+    conn = private_connection(owner)
+    await owner._dispatch(json.dumps(LIVE_LOGIN_BAD), conn)
+    assert not conn.logged_in.is_set()
+    assert conn.login_result.is_set()
+    assert "invalid params" in conn.login_error
+    assert "Token invalid" in conn.login_error
+
+
+async def test_live_failure_message_never_leaks_credentials():
+    owner = BitunixWS("public-api-key", "super-secret-key")
+    conn = private_connection(owner)
+    payload = {"op": "login", "data": {"result": False, "msg": "bad sign super-secret-key"}}
+    await owner._dispatch(json.dumps(payload), conn)
+    assert "super-secret-key" not in conn.login_error
+    assert "***" in conn.login_error
+
+
+async def test_unknown_login_shape_fails_closed():
+    owner = BitunixWS()
+    conn = private_connection(owner)
+    await owner._dispatch(json.dumps({"op": "login"}), conn)
+    assert not conn.logged_in.is_set()
+    assert "unrecognized" in conn.login_error
+
+
 @pytest.mark.parametrize(
     "code,message",
     [

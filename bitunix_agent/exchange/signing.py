@@ -66,13 +66,48 @@ def rest_headers(api_key: str, secret_key: str, query_params: str = "", body: st
     }
 
 
-def ws_login_args(api_key: str, secret_key: str, *, offset_ms: int = 0) -> dict[str, Any]:
-    """WebSocket login (websocket/prepare): timestamp in SECONDS (int),
-    digest = SHA256(nonce + timestamp + apiKey), sign = SHA256(digest + secretKey)."""
+WS_SIGN_VARIANTS = ("params", "simple")
+WS_TIMESTAMP_UNITS = ("seconds", "milliseconds")
+
+
+def ws_login_args(api_key: str, secret_key: str, *, offset_ms: int = 0,
+                  variant: str = "params", timestamp_unit: str = "seconds") -> dict[str, Any]:
+    """WebSocket login arguments (websocket/prepare + common/sign).
+
+    variant="params" (default) follows the canonical 'WebSocket API Signature' in
+    common/sign: every field except ``sign`` is sorted by ASCII key, concatenated as
+    key+value with spaces removed, and appended to the digest input:
+        params  = "apiKey<key>nonce<nonce>timestamp<ts>"
+        digest  = SHA256(nonce + timestamp + apiKey + params)
+        sign    = SHA256(digest + secretKey)
+
+    variant="simple" follows the Go demo on websocket/prepare, which omits ``params``:
+        digest  = SHA256(nonce + timestamp + apiKey)
+        sign    = SHA256(digest + secretKey)
+
+    The two official pages disagree; ``params`` is the canonical sign.md form and is
+    what the exchange validates against. Use tools/ws_login_probe.py to confirm which
+    form the live endpoint accepts before changing this default.
+
+    timestamp_unit="seconds" matches websocket/prepare (Unix seconds, e.g. 1747402389).
+    """
+    if variant not in WS_SIGN_VARIANTS:
+        raise ValueError(f"unknown ws sign variant {variant!r}; expected one of {WS_SIGN_VARIANTS}")
+    if timestamp_unit not in WS_TIMESTAMP_UNITS:
+        raise ValueError(f"unknown ws timestamp unit {timestamp_unit!r}; expected one of {WS_TIMESTAMP_UNITS}")
     nonce = make_nonce()
-    ts = int((time.time() * 1000 + offset_ms) // 1000)
-    digest = sha256_hex(nonce + str(ts) + api_key)
-    return {"apiKey": api_key, "timestamp": ts, "nonce": nonce, "sign": sha256_hex(digest + secret_key)}
+    if timestamp_unit == "seconds":
+        ts: Any = int((time.time() * 1000 + offset_ms) // 1000)
+    else:
+        ts = int(time.time() * 1000 + offset_ms)
+    params = {"apiKey": api_key, "timestamp": ts, "nonce": nonce}
+    if variant == "params":
+        # Canonical: the signed params string must match the fields actually sent.
+        sign = ws_params_sign(params, secret_key)
+    else:
+        digest = sha256_hex(nonce + str(ts) + api_key)
+        sign = sha256_hex(digest + secret_key)
+    return {**params, "sign": sign}
 
 
 def ws_params_sign(params: Mapping[str, Any], secret_key: str) -> str:

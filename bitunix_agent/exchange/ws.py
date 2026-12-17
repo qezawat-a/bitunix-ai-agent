@@ -180,7 +180,12 @@ class _Conn:
         self.logged_in.clear()
         try:
             await self.throttle.wait()
-            args = ws_login_args(self.owner.api_key, self.owner.secret_key)
+            args = ws_login_args(
+                self.owner.api_key,
+                self.owner.secret_key,
+                variant=self.owner.login_sign_variant,
+                timestamp_unit=self.owner.login_timestamp_unit,
+            )
             await self.ws.send(json.dumps({"op": "login", "args": [args]}, separators=(",", ":")))
             try:
                 await asyncio.wait_for(self.login_result.wait(), self.owner.login_timeout)
@@ -214,6 +219,80 @@ class _Conn:
             await self.send({"op": op, "args": args[i : i + 50]})
 
 
+def _redact(text: str, api_key: str = "", secret_key: str = "") -> str:
+    """Server payloads can echo credentials; never let them reach the logs."""
+    for secret in (api_key, secret_key):
+        if secret and len(secret) >= 8:
+            text = text.replace(secret, "***")
+    return text[:200]
+
+
+def _rejection_reason(code, text: str) -> str:
+    base = _login_rejection_code(code) if code is not None else "login rejected"
+    return f"{base}: {text}" if text else base
+
+
+def _login_rejection_code(code) -> str:
+    """Documented Bitunix authentication error codes (api-docs/futures/ErrorCode)."""
+    documented = {
+        10003: "api-key is empty (check BITUNIX_API_KEY)",
+        10004: "deployment IP is not in the API key IP whitelist",
+        10005: "exchange rate limit hit; retry later",
+        10006: "requests too frequent; retry later",
+        10007: "signature error (check API key/secret and clock sync)",
+        10008: "parameter does not comply with the required rule",
+        10010: "nonce too long (must be shorter than 64 characters)",
+        10011: "timestamp outside the 60,000 ms server-time window (check clock sync)",
+    }
+    for key, message in documented.items():
+        if code in (key, str(key)):
+            return f"login rejected ({key}): {message}"
+    if code is None:
+        return "login acknowledgement rejected"
+    return f"login acknowledgement rejected (code={code})"
+
+
+def login_verdict(msg: dict, api_key: str = "", secret_key: str = "") -> tuple[bool, str, bool]:
+    """Interpret the exchange's login acknowledgement.
+
+    The live private endpoint answers with the verdict nested in "data"
+    (verified against wss://fapi.bitunix.com/private/):
+        {"op": "connect", "data": {"result": true}}
+        {"op": "login",  "data": {"result": true}}
+        {"op": "login",  "data": {"result": false, "msg": "..."}}
+
+    Older servers used a top-level "code" or "success". All of them are read
+    here, because reading only "code" makes a successful login look rejected.
+
+    Returns (accepted, reason, answered): "answered" is False when the payload
+    carried no login verdict at all.
+    """
+    raw_data = msg.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+    result = data.get("result", msg.get("result"))
+    code = data.get("code", msg.get("code"))
+    success = data.get("success", msg.get("success"))
+    text = str(data.get("msg") or msg.get("msg") or "")
+    if text:
+        text = _redact(text, api_key, secret_key)
+    answered = result is not None or code is not None or success is not None
+
+    if result is False or success is False:
+        return False, _rejection_reason(code, text), True
+    if code is not None:
+        try:
+            ok_code = int(code) == 0
+        except (TypeError, ValueError):
+            ok_code = False
+        if not ok_code:
+            return False, _rejection_reason(code, text), True
+    if result is True or success is True:
+        return True, "", True
+    if code is not None:
+        return True, "", True
+    return False, "login acknowledgement rejected (unrecognized server response shape)", False
+
+
 class BitunixWS:
     def __init__(
         self,
@@ -227,10 +306,14 @@ class BitunixWS:
         kline_history: int = 500,
         trade_history: int = 500,
         login_timeout: float = 10.0,
+        login_sign_variant: str = "params",
+        login_timestamp_unit: str = "seconds",
     ):
         if not math.isfinite(login_timeout) or login_timeout <= 0:
             raise ValueError("login_timeout must be positive and finite")
         self.login_timeout = login_timeout
+        self.login_sign_variant = login_sign_variant
+        self.login_timestamp_unit = login_timestamp_unit
         self.api_key, self.secret_key = api_key, secret_key
         self.public_url, self.private_url = public_url, private_url
         self.ping_interval = ping_interval
@@ -388,18 +471,8 @@ class BitunixWS:
 
     # ------------------------------------------------------------------ dispatch
 
-    @staticmethod
-    def _login_rejection(code) -> str:
-        # Documented Bitunix codes: 10004 = IP not in the apikey IP whitelist,
-        # 10007 = signature error. Numeric codes are safe to expose; message
-        # payloads are not, because they can echo credentials.
-        if code in (10004, "10004"):
-            return "login rejected (10004): deployment IP is not in the API key IP whitelist"
-        if code in (10007, "10007"):
-            return "login rejected (10007): signature error (check API key/secret and clock sync)"
-        if code is None:
-            return "login acknowledgement rejected"
-        return f"login acknowledgement rejected (code={code})"
+    def _login_verdict(self, msg: dict) -> tuple[bool, str, bool]:
+        return login_verdict(msg, self.api_key, self.secret_key)
 
     async def _dispatch(self, raw: str | bytes, conn: _Conn):
         try:
@@ -412,14 +485,13 @@ class BitunixWS:
         if op == "ping":
             return
         if conn.private and (op == "login" or msg.get("event") == "login"):
-            code = msg.get("code")
-            ok = (code in (0, "0") or (code is None and msg.get("success") is True)) and msg.get("success") is not False
-            if ok:
+            accepted, reason, _ = self._login_verdict(msg)
+            if accepted:
                 conn.logged_in.set()
                 log.info("ws private login acknowledged")
             else:
-                conn.login_error = self._login_rejection(code)
-                log.warning("ws private login rejected")
+                conn.login_error = reason
+                log.warning("ws private login rejected: %s", reason)
             conn.login_result.set()
             return
         ch = msg.get("ch")
@@ -427,12 +499,12 @@ class BitunixWS:
             # Older servers send a bare {code: 0} acknowledgement. Do not let
             # unrelated operations or private channel data imply authentication.
             if conn.private and not conn.logged_in.is_set() and not op and not msg.get("event"):
-                code = msg.get("code")
-                if code in (0, "0") and msg.get("success") is not False:
+                accepted, reason, answered = self._login_verdict(msg)
+                if accepted:
                     conn.logged_in.set()
                     conn.login_result.set()
-                elif code is not None:
-                    conn.login_error = self._login_rejection(code)
+                elif answered:
+                    conn.login_error = reason
                     conn.login_result.set()
             return
         if conn.private and not conn.logged_in.is_set():

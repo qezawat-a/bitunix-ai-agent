@@ -1,14 +1,24 @@
 import hashlib
 import json
+import re
+from pathlib import Path
 
 import httpx
 import pytest
 
 from bitunix_agent.exchange.errors import BitunixAPIError, ValidationError
 from bitunix_agent.exchange.rest import BitunixREST
-from bitunix_agent.exchange.signing import compact_json, rest_sign, sorted_query_for_sign, ws_login_args
+from bitunix_agent.exchange.signing import (
+    compact_json,
+    rest_sign,
+    sorted_query_for_sign,
+    ws_login_args,
+    ws_params_sign,
+)
 from bitunix_agent.exchange.spec_generated import SPEC
 from bitunix_agent.exchange.validation import validate
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def h(s):
@@ -26,11 +36,67 @@ def test_rest_sign_matches_official_example():
     assert compact_json({"uid": "2899", "arr": [{"id": 1, "name": "maple"}, {"id": 2, "name": "lily"}]}) == body
 
 
-def test_ws_login_sign():
+def test_ws_params_sign_matches_official_websocket_example():
+    # The example is read from the pinned official docs snapshot instead of being
+    # copied here, so this test cannot drift from the spec it claims to follow
+    # and no public example credential is stored in the test source.
+    text = (ROOT / "docs_snapshot" / "official_txt" / "common__sign.txt").read_text()
+    example = re.search(r'String params = "([^"]+)"', text)
+    assert example, "common__sign.txt no longer contains the params example"
+    params_example = example.group(1)
+    fields = re.fullmatch(
+        r"apiKey(?P<api_key>[0-9a-f]+)nonce(?P<nonce>\d+)symbol(?P<symbol>[A-Z]+)timestamp(?P<timestamp>\d+)",
+        params_example,
+    )
+    assert fields, f"unexpected documented params example: {params_example}"
+    params = dict(fields.groupdict())
+    params["apiKey"] = params.pop("api_key")
+
+    # The documented formula, read from the same snapshot. The page also documents
+    # the REST digest, so anchor on the section that follows the WebSocket example.
+    tail = text[example.end():]
+    assert re.search(r"String digest = SHA256\(([^)]+)\)", tail).group(1) == "nonce + timestamp + apiKey + params"
+    assert re.search(r"String sign = SHA256\(([^)]+)\)", tail).group(1) == "digest + secretKey"
+
+    assert sorted_query_for_sign(params) == params_example
+    digest = h(params["nonce"] + params["timestamp"] + params["apiKey"] + params_example)
+    assert ws_params_sign(params, "secret") == h(digest + "secret")
+
+
+def test_ws_login_sign_uses_canonical_params_form():
+    # common/sign "WebSocket API Signature": every field except sign, sorted by ASCII
+    # key, concatenated as key+value with spaces removed.
     a = ws_login_args("k", "s")
     assert isinstance(a["timestamp"], int) and a["timestamp"] < 10**11  # seconds
-    assert a["sign"] == h(h(a["nonce"] + str(a["timestamp"]) + "k") + "s")
+    params = f"apiKeyknonce{a['nonce']}timestamp{a['timestamp']}"
+    assert a["sign"] == h(h(a["nonce"] + str(a["timestamp"]) + "k" + params) + "s")
     assert len(a["nonce"]) < 64
+
+
+def test_ws_login_sign_simple_variant_matches_prepare_demo():
+    a = ws_login_args("k", "s", variant="simple")
+    assert a["sign"] == h(h(a["nonce"] + str(a["timestamp"]) + "k") + "s")
+
+
+def test_ws_login_sign_variants_differ():
+    canonical = ws_login_args("k", "s", variant="params")
+    simple = ws_login_args("k", "s", variant="simple")
+    assert canonical["sign"] != simple["sign"]
+    # Only the signature differs; the signed fields are identical.
+    assert canonical["apiKey"] == simple["apiKey"]
+
+
+def test_ws_login_timestamp_units():
+    seconds = ws_login_args("k", "s", timestamp_unit="seconds")
+    millis = ws_login_args("k", "s", timestamp_unit="milliseconds")
+    assert seconds["timestamp"] < 10**11
+    assert millis["timestamp"] > 10**12
+
+
+@pytest.mark.parametrize("kwargs", [{"variant": "nope"}, {"timestamp_unit": "nope"}])
+def test_ws_login_rejects_unknown_options(kwargs):
+    with pytest.raises(ValueError):
+        ws_login_args("k", "s", **kwargs)
 
 
 class Recorder:

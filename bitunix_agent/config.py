@@ -5,6 +5,10 @@ import math
 import os
 from dataclasses import dataclass, field
 
+# The valid WebSocket login signature forms live next to the code that signs
+# them, so the accepted values can never drift apart.
+from bitunix_agent.exchange.signing import WS_SIGN_VARIANTS, WS_TIMESTAMP_UNITS
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -38,6 +42,19 @@ def _f(name: str, default: float) -> float:
         return float(m.group(0))
     import warnings
     warnings.warn(f"{name}={v!r} is not a number; using default {default}")
+    return default
+
+
+def _choice(name: str, allowed: tuple[str, ...], default: str) -> str:
+    """Enum-like settings: an unknown value falls back to the default with a warning."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.split("#", 1)[0].strip().strip("\"'").lower()
+    if value in allowed:
+        return value
+    import warnings
+    warnings.warn(f"{name}={raw!r} is not one of {allowed}; using default {default}")
     return default
 
 
@@ -106,6 +123,8 @@ class Settings:
     bitunix_ws_public: str = field(default_factory=lambda: os.getenv("BITUNIX_WS_PUBLIC", "wss://fapi.bitunix.com/public/"))
     bitunix_ws_private: str = field(default_factory=lambda: os.getenv("BITUNIX_WS_PRIVATE", "wss://fapi.bitunix.com/private/"))
     ws_login_timeout_s: float = field(default_factory=lambda: _positive_seconds("WS_LOGIN_TIMEOUT_S", 10.0))
+    ws_login_sign_variant: str = field(default_factory=lambda: _choice("WS_LOGIN_SIGN_VARIANT", WS_SIGN_VARIANTS, "params"))
+    ws_login_timestamp_unit: str = field(default_factory=lambda: _choice("WS_LOGIN_TIMESTAMP_UNIT", WS_TIMESTAMP_UNITS, "seconds"))
     margin_coin: str = field(default_factory=lambda: os.getenv("MARGIN_COIN", "USDT"))
     http_proxy: str | None = field(default_factory=lambda: _bitunix_proxy())
     dry_run: bool = field(default_factory=lambda: _b("DRY_RUN", True))
