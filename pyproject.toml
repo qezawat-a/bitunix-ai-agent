@@ -3,3 +3,32 @@ name = "bitunix-ai-agent"
 version = "1.0.0"
 description = "AI trading agent for Bitunix futures: every official endpoint, WebSocket channel and parameter, with Telegram, Slack and an HTTP API for Android."
 requires-python = ">=3.10"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+# Enforce correctness now without a repository-wide formatting rewrite.
+# Broaden E/F/I and typing coverage in separately reviewed cleanup PRs.
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.mypy]
+python_version = "3.10"
+files = [
+    "bitunix_agent/config.py",
+    "bitunix_agent/exchange/ws.py",
+    "bitunix_agent/storage/backend.py",
+    "bitunix_agent/finance/money.py",
+]
+follow_imports = "skip"
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[tool.coverage.run]
+source = ["bitunix_agent"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true

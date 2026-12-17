@@ -14,6 +14,8 @@ import asyncio
 import collections
 import json
 import logging
+import math
+import random
 import time
 from datetime import datetime
 from decimal import Decimal
@@ -71,7 +73,7 @@ class _Conn:
 
     def __init__(self, url: str, name: str, owner: "BitunixWS", private: bool = False):
         self.url, self.name, self.owner, self.private = url, name, owner, private
-        self.ws = None
+        self.ws: Any = None
         self.subs: dict[tuple[str, str], dict] = {}
         self.throttle = _Throttle(WS_MAX_MESSAGES_PER_SEC)
         self.connected = asyncio.Event()
@@ -81,6 +83,9 @@ class _Conn:
         self._task: asyncio.Task | None = None
         self._stop = False
         self.last_msg = 0.0
+        self.login_failures = 0
+        self.consecutive_login_failures = 0
+        self.last_login_error: str | None = None
 
     async def send(self, msg: dict):
         await self.connected.wait()
@@ -93,13 +98,24 @@ class _Conn:
 
     async def stop(self):
         self._stop = True
-        if self.ws:
-            await self.ws.close()
         if self._task:
             self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+
+    async def _receive(self, ws):
+        """Exactly one receiver, running BEFORE waiting for a login acknowledgement."""
+        try:
+            async for raw in ws:
+                self.last_msg = time.time()
+                await self.owner._dispatch(raw, self)
+        finally:
+            if self.private and not self.login_result.is_set():
+                self.login_error = "connection closed before login response"
+                self.login_result.set()
 
     async def _run(self):
-        backoff = 1
+        backoff = 1.0
         while not self._stop:
             try:
                 kw = {"ping_interval": None, "close_timeout": 5, "open_timeout": 15, "max_size": 2**24}
@@ -108,31 +124,37 @@ class _Conn:
                 async with websockets.connect(self.url, **kw) as ws:
                     self.ws = ws
                     self.connected.set()
-                    backoff = 1
                     log.info("ws %s connected", self.name)
-                    pinger = asyncio.create_task(self._pinger())
+                    receiver = asyncio.create_task(self._receive(ws), name=f"ws-{self.name}-receive")
+                    pinger = asyncio.create_task(self._pinger(), name=f"ws-{self.name}-ping")
                     try:
                         if self.private:
                             await self._login()
                         if self.subs:
                             await self._send_subs("subscribe", list(self.subs.values()))
-                        async for raw in ws:
-                            self.last_msg = time.time()
-                            await self.owner._dispatch(raw, self)
+                        # Reset only after authentication/subscription succeeds. A TCP
+                        # connection alone must not reset login-failure backoff.
+                        backoff = 1.0
+                        await receiver
                     finally:
+                        receiver.cancel()
                         pinger.cancel()
+                        await asyncio.gather(receiver, pinger, return_exceptions=True)
             except asyncio.CancelledError:
                 break
-            except Exception as e:  # reconnect on anything
-                log.warning("ws %s error: %r", self.name, e)
-            self.connected.clear()
-            self.logged_in.clear()
-            self.login_result.clear()
-            self.login_error = None
+            except Exception as e:
+                # Exception messages and server payloads can echo credentials.
+                log.warning("ws %s error (%s)", self.name, type(e).__name__)
+            finally:
+                self.connected.clear()
+                self.logged_in.clear()
+                self.login_result.clear()
+                self.login_error = None
+                self.ws = None
             if self._stop:
                 break
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 30)
+            await asyncio.sleep(min(30.0, backoff * random.uniform(0.8, 1.2)))
+            backoff = min(backoff * 2, 30.0)
 
     async def _pinger(self):
         while True:
@@ -144,19 +166,31 @@ class _Conn:
 
     async def _login(self):
         self.login_error = None
-        await self.throttle.wait()
-        args = ws_login_args(self.owner.api_key, self.owner.secret_key)
-        await self.ws.send(json.dumps({"op": "login", "args": [args]}, separators=(",", ":")))
-        # Wait for the login ack. A failed or missing ack raises, so the socket closes and
-        # the reconnect loop retries instead of staying connected without private data.
+        self.login_result.clear()
+        self.logged_in.clear()
         try:
-            await asyncio.wait_for(self.login_result.wait(), 2)
-        except asyncio.TimeoutError:
-            log.error("ws %s login timed out: no login response in 2 s", self.name)
-            raise ConnectionError("private websocket login timed out") from None
-        if self.login_error:
-            log.error("ws %s login failed: %s", self.name, self.login_error)
-            raise ConnectionError(f"private websocket login failed: {self.login_error}")
+            await self.throttle.wait()
+            args = ws_login_args(self.owner.api_key, self.owner.secret_key)
+            await self.ws.send(json.dumps({"op": "login", "args": [args]}, separators=(",", ":")))
+            try:
+                await asyncio.wait_for(self.login_result.wait(), self.owner.login_timeout)
+            except asyncio.TimeoutError:
+                self.login_error = "login acknowledgement timed out"
+                raise ConnectionError("private websocket login timed out") from None
+            if self.login_error or not self.logged_in.is_set():
+                self.login_error = self.login_error or "login acknowledgement rejected"
+                raise ConnectionError(f"private websocket login failed: {self.login_error}")
+        except Exception:
+            self.login_failures += 1
+            self.consecutive_login_failures += 1
+            self.last_login_error = self.login_error or "login transport failure"
+            logger = log.error if self.consecutive_login_failures >= 5 else log.warning
+            logger("ws %s login failure: %s (consecutive=%d, total=%d)",
+                   self.name, self.last_login_error, self.consecutive_login_failures, self.login_failures)
+            raise
+        else:
+            self.consecutive_login_failures = 0
+            self.last_login_error = None
 
     async def _send_subs(self, op: str, args: list[dict]):
         # several args fit in one message; chunk to keep messages small.
@@ -168,7 +202,10 @@ class _Conn:
 class BitunixWS:
     def __init__(self, api_key: str = "", secret_key: str = "", *, public_url: str = WS_PUBLIC_URL,
                  private_url: str = WS_PRIVATE_URL, ping_interval: float = 15.0, proxy: Any = None,
-                 kline_history: int = 500, trade_history: int = 500):
+                 kline_history: int = 500, trade_history: int = 500, login_timeout: float = 10.0):
+        if not math.isfinite(login_timeout) or login_timeout <= 0:
+            raise ValueError("login_timeout must be positive and finite")
+        self.login_timeout = login_timeout
         self.api_key, self.secret_key = api_key, secret_key
         self.public_url, self.private_url = public_url, private_url
         self.ping_interval = ping_interval
@@ -234,7 +271,7 @@ class BitunixWS:
         ts = k.get("ts")
         ms = INTERVAL_MS.get(interval)
         try:
-            t = int(ts)
+            t = int(ts) if ts is not None else None
         except (TypeError, ValueError):
             t = None
         return {"time": t - t % ms if t is not None and ms else t, "open": k.get("o"), "high": k.get("h"),
@@ -292,6 +329,9 @@ class BitunixWS:
                                     "last_msg_age_s": round(time.time() - c.last_msg, 1) if c.last_msg else None} for c in self._public],
             "private": None if not self._private else {"connected": self._private.connected.is_set(),
                                                        "logged_in": self._private.logged_in.is_set(),
+                                                       "login_failures_total": self._private.login_failures,
+                                                       "consecutive_login_failures": self._private.consecutive_login_failures,
+                                                       "last_login_error": self._private.last_login_error,
                                                        "last_msg_age_s": round(time.time() - self._private.last_msg, 1) if self._private.last_msg else None},
         }
 
@@ -301,35 +341,37 @@ class BitunixWS:
             msg = json.loads(raw)
         except ValueError:
             return
+        if not isinstance(msg, dict):
+            return
         op = msg.get("op")
         if op == "ping":
             return
-        if op == "login" or (conn.private and msg.get("event") == "login") or (op and "login" in str(op)):
+        if conn.private and (op == "login" or msg.get("event") == "login"):
             code = msg.get("code")
-            ok = code in (None, 0, "0") and msg.get("success") is not False
+            ok = (code in (0, "0") or (code is None and msg.get("success") is True)) and msg.get("success") is not False
             if ok:
                 conn.logged_in.set()
-                log.info("ws private login response: %s", str(msg)[:200])
+                log.info("ws private login acknowledged")
             else:
-                conn.login_error = str(msg.get("msg") or msg)[:200]
-                log.warning("ws private login failed: %s", conn.login_error)
+                conn.login_error = "Invalid API Key" if code in (10004, "10004") else "login acknowledgement rejected"
+                log.warning("ws private login rejected")
             conn.login_result.set()
             return
         ch = msg.get("ch")
         if not ch:
-            if conn.private and not conn.logged_in.is_set():
+            # Older servers send a bare {code: 0} acknowledgement. Do not let
+            # unrelated operations or private channel data imply authentication.
+            if conn.private and not conn.logged_in.is_set() and not op and not msg.get("event"):
                 code = msg.get("code")
-                if code in (0, "0"):
+                if code in (0, "0") and msg.get("success") is not False:
                     conn.logged_in.set()
                     conn.login_result.set()
-                elif code is not None and msg.get("msg"):
-                    conn.login_error = f"{code}: {msg.get('msg')}"[:200]
-                    log.warning("ws private login failed: %s", conn.login_error)
+                elif code is not None:
+                    conn.login_error = "Invalid API Key" if code in (10004, "10004") else "login acknowledgement rejected"
                     conn.login_result.set()
-            log.debug("ws non-channel msg: %s", str(msg)[:300])
             return
-        if conn.private:
-            conn.logged_in.set()
+        if conn.private and not conn.logged_in.is_set():
+            return
         kind = self._apply(msg)
         evt = {"kind": kind, **msg}
         if kind in ("order", "position", "tpsl", "balance"):
@@ -346,7 +388,8 @@ class BitunixWS:
                 log.exception("ws handler error")
 
     def _apply(self, msg: dict) -> str:
-        ch, sym, data = msg["ch"], msg.get("symbol", ""), msg.get("data")
+        ch, sym = msg["ch"], msg.get("symbol", "")
+        data: Any = msg.get("data")
         ts = msg.get("ts")
         if ch == "tickers":
             for t in data or []:

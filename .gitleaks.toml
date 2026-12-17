@@ -1,0 +1,23 @@
+title = "Bitunix AI Agent secret scanning"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+
+# Do not blanket-exempt tests or exchange documentation: real secrets there
+# must still fail CI. These two exact values are existing synthetic examples.
+[[rules.allowlists]]
+description = "Synthetic key used to test masking (test_agent_powers.py)"
+regexTarget = "secret"
+regexes = ['^sk-1234567890abcdef$']
+paths = ['^tests/test_agent_powers\.py$']
+condition = "AND"
+
+[[rules.allowlists]]
+description = "Public request-example key in the pinned official docs snapshot"
+regexTarget = "secret"
+regexes = ['^a91ma19akoo5kjihgvnkllohs61cvdf19v8a65a1a5s61cv6a81va65sdf19v8a65a1$']
+paths = ['^docs_snapshot/official_txt/websocket__prepare__WebSocket\.txt$']
+condition = "AND"

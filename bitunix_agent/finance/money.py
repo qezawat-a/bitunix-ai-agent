@@ -137,11 +137,11 @@ def period_for(period: str | None = None, start: str | None = None, end: str | N
     if p == "yesterday":
         return Period((ref - timedelta(days=1)).isoformat(), as_of, "yesterday")
     if p == "week":
-        s = ref - timedelta(days=ref.weekday())
-        return Period(s.isoformat(), (s + timedelta(days=7)).isoformat(), "this week")
+        week_start = ref - timedelta(days=ref.weekday())
+        return Period(week_start.isoformat(), (week_start + timedelta(days=7)).isoformat(), "this week")
     if p == "last_week":
-        s = ref - timedelta(days=ref.weekday()) - timedelta(days=7)
-        return Period(s.isoformat(), (s + timedelta(days=7)).isoformat(), "last week")
+        week_start = ref - timedelta(days=ref.weekday()) - timedelta(days=7)
+        return Period(week_start.isoformat(), (week_start + timedelta(days=7)).isoformat(), "last week")
     if p in ("7d", "last_7d"):
         return Period((ref - timedelta(days=6)).isoformat(), (ref + timedelta(days=1)).isoformat(), "last 7 days")
     if p in ("30d", "last_30d"):

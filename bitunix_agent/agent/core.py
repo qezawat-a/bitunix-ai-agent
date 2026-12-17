@@ -127,7 +127,8 @@ class Agent:
         self.rest = BitunixREST(settings.bitunix_api_key, settings.bitunix_secret_key, base_url=settings.bitunix_rest_url,
                                 dry_run=settings.dry_run, proxy=settings.http_proxy)
         self.ws = BitunixWS(settings.bitunix_api_key, settings.bitunix_secret_key, public_url=settings.bitunix_ws_public,
-                            private_url=settings.bitunix_ws_private)
+                            private_url=settings.bitunix_ws_private, proxy=settings.http_proxy,
+                            login_timeout=settings.ws_login_timeout_s)
         self.engine = TradingEngine(self.rest, self.ws, settings, RiskManager(settings))
         self.services = Services(settings, self.rest, self.ws, self.engine, self.db)
         # One shared finance ledger for every chat, tool and API route.
@@ -213,6 +214,7 @@ class Agent:
             self.rest.dry_run = s.dry_run
         self.rest.api_key, self.rest.secret_key = s.bitunix_api_key, s.bitunix_secret_key
         self.ws.api_key, self.ws.secret_key = s.bitunix_api_key, s.bitunix_secret_key
+        self.ws.login_timeout = s.ws_login_timeout_s
         if changed is None or (changed or "").startswith("LLM_"):
             try:
                 self.llm = LLM(s.llm_provider, s.llm_api_key, s.llm_model, s.llm_base_url, s.llm_temperature) if s.llm_api_key else None

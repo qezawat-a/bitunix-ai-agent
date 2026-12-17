@@ -1,4 +1,4 @@
-[![Docker Image CI](https://github.com/qezawat-a/bitunix-ai-agent/actions/workflows/docker-image.yml/badge.svg)](https://github.com/qezawat-a/bitunix-ai-agent/actions/workflows/docker-image.yml)
+[![CI](https://github.com/qezawat-a/bitunix-ai-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/qezawat-a/bitunix-ai-agent/actions/workflows/ci.yml)
 
 
 # Bitunix AI Futures Agent
@@ -18,13 +18,20 @@ Built straight from the official Bitunix futures docs (snapshot of all 50 pages 
 
 `PARAMETERS.md` lists every endpoint, parameter, enum, rule, response field and push field. `tests/test_spec_vs_docs.py` fails if a single one is missing or differs from the docs.
 
+## Code quality and reviews
+
+See [contributing / rollout](CONTRIBUTING.md), [review standards](code-review-standards.md) and
+[the quick checklist](code-review-quick-checklist.md). CI runs offline tests on Python 3.10/3.12, real PostgreSQL
+regressions, scoped lint/types/formatting, secrets/dependency checks and Docker smoke tests.
+Required independent approvals and protected main are configured as described in `CONTRIBUTING.md`.
+
 ## Quick start
 
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
 cp .env.example .env                                    # fill in keys
-pytest                                                  # 183 tests, offline + live public API
+python -m pytest                                        # offline by default; live tests are opt-in
 python -m bitunix_agent --check                         # verifies keys, signature, permissions
 python -m bitunix_agent --cli                           # chat in the terminal
 python -m bitunix_agent --finance                       # finance dashboard (no LLM, no keys)

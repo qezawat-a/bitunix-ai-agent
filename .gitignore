@@ -3,3 +3,11 @@ data/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Local quality reports and caches
+.coverage
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+*.patch

@@ -217,6 +217,7 @@ def test_ws_dispatch_official_samples():
         await ws._dispatch(json.dumps({"ch": "depth_books", "symbol": "BTCUSDT", "ts": 1, "data": {"b": [["100", "1"], ["99", "2"]], "a": [["101", "1"]]}}), C)
         await ws._dispatch(json.dumps({"ch": "depth_books", "symbol": "BTCUSDT", "ts": 2, "data": {"b": [["100", "0"]], "a": []}}), C)
         C.private = True
+        C.logged_in.set()  # Private sample messages are only applied after authenticated login.
         await ws._dispatch(json.dumps({"ch": "tpsl", "ts": 1, "data": {"event": "CREATE", "status": "NEW", "orderId": "t", "positionId": "p"}}), C)
         await ws._dispatch(json.dumps({"ch": "position", "ts": 1, "data": {"event": "OPEN", "positionId": "p", "qty": "1"}}), C)
         await ws._dispatch(json.dumps({"ch": "order", "ts": 1, "data": {"event": "UPDATE", "orderId": "o1", "orderStatus": "NEW"}}), C)

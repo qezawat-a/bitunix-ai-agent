@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import threading
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 log = logging.getLogger("bitunix.db")
@@ -95,7 +96,7 @@ class SqliteConn(Conn):
 def _pg_params(url: str) -> dict:
     u = urlparse(url)
     q = {k: v[-1] for k, v in parse_qs(u.query).items()}
-    p = {"user": unquote(u.username or ""), "password": unquote(u.password or "") or None,
+    p: dict[str, Any] = {"user": unquote(u.username or ""), "password": unquote(u.password or "") or None,
          "host": u.hostname or "localhost", "port": u.port or 5432, "database": unquote((u.path or "/").lstrip("/")) or None,
          "timeout": 30, "application_name": "j-rock"}
     local = p["host"] in ("localhost", "127.0.0.1", "::1") or p["host"].endswith(".internal")
@@ -117,6 +118,11 @@ def translate(sql: str) -> list[str]:
     s = re.sub(r"INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY", s, flags=re.I)
     s = re.sub(r"\bREAL\b", "DOUBLE PRECISION", s)
     s = re.sub(r'(?<![\w"])(trailing)(?![\w"])', r'"\1"', s)  # reserved word in Postgres
+    # SQLite's conflict-ignore syntax is not valid PostgreSQL. Keep uniqueness
+    # handling in the database (a SELECT-then-INSERT would race across replicas).
+    if re.match(r"\s*INSERT OR IGNORE INTO\b", s, flags=re.I):
+        s = re.sub(r"INSERT OR IGNORE", "INSERT", s, count=1, flags=re.I)
+        return [s.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"]
     m = re.match(r'\s*INSERT OR REPLACE INTO ("?\w+"?)', s, flags=re.I)
     if m:
         table = m.group(1).strip('"')
@@ -129,7 +135,7 @@ class PgConn(Conn):
     def __init__(self, url: str):
         self.url = url
         self.lock = threading.RLock()
-        self.conn = None
+        self.conn: Any = None
         self._connect()
 
     def _connect(self):

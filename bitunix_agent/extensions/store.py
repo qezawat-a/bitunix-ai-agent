@@ -30,6 +30,7 @@ KNOWN = {
     "WORKSPACE_DIR": "folder for projects J-Rock works on", "SHELL_TIMEOUT": "seconds per shell command",
     "DATABASE_URL": "Postgres/Neon URL; memory, settings, skills and MCP survive redeploys (restart needed)",
     "API_HOST": "listen address, keep 0.0.0.0 (never a domain)", "API_PORT": "listen port, default 8080",
+    "WS_LOGIN_TIMEOUT_S": "private WebSocket login deadline in seconds (positive, default 10; applies live)",
     "FINANCE_DB_PATH": "SQLite file for the finance ledger and budgets (default: same as DB_PATH)",
 }
 NEEDS_RESTART = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_PROXY", "TELEGRAM_API_URL", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_PROXY",

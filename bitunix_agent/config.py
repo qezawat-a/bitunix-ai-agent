@@ -1,6 +1,7 @@
 """All settings come from environment variables (or a .env file)."""
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -38,6 +39,16 @@ def _f(name: str, default: float) -> float:
     import warnings
     warnings.warn(f"{name}={v!r} is not a number; using default {default}")
     return default
+
+
+def _positive_seconds(name: str, default: float) -> float:
+    """Network deadlines must be positive and finite, unlike optional risk limits."""
+    value = _f(name, default)
+    if not math.isfinite(value) or value <= 0:
+        import warnings
+        warnings.warn(f"{name} must be positive and finite; using default {default}")
+        return default
+    return value
 
 
 def _list(name: str) -> list[str]:
@@ -94,6 +105,7 @@ class Settings:
     bitunix_rest_url: str = field(default_factory=lambda: os.getenv("BITUNIX_REST_URL", "https://fapi.bitunix.com"))
     bitunix_ws_public: str = field(default_factory=lambda: os.getenv("BITUNIX_WS_PUBLIC", "wss://fapi.bitunix.com/public/"))
     bitunix_ws_private: str = field(default_factory=lambda: os.getenv("BITUNIX_WS_PRIVATE", "wss://fapi.bitunix.com/private/"))
+    ws_login_timeout_s: float = field(default_factory=lambda: _positive_seconds("WS_LOGIN_TIMEOUT_S", 10.0))
     margin_coin: str = field(default_factory=lambda: os.getenv("MARGIN_COIN", "USDT"))
     http_proxy: str | None = field(default_factory=lambda: _bitunix_proxy())
     dry_run: bool = field(default_factory=lambda: _b("DRY_RUN", True))

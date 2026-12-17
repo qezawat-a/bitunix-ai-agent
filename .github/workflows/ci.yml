@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DRY_RUN: "true"
+
+jobs:
+  offline:
+    name: Offline tests (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Offline regression tests and coverage
+        run: python -m pytest -m "not live and not postgres" --cov --cov-report=term-missing
+
+  quality:
+    name: Quality checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Repository-wide correctness lint
+        run: python -m ruff check .
+      - name: Full lint for new regression tests
+        run: python -m ruff check --select E4,E7,E9,F,I tests/test_sql_ignore.py tests/test_ws_login.py tests/test_postgres_ledger.py tests/test_review_policy.py
+      - name: Formatting for new regression tests
+        run: python -m ruff format --check tests/test_sql_ignore.py tests/test_ws_login.py tests/test_postgres_ledger.py tests/test_review_policy.py
+      - name: Type-check the explicit initial scope
+        run: python -m mypy
+
+  postgres:
+    name: PostgreSQL integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811
+        env:
+          POSTGRES_USER: review_ci
+          POSTGRES_PASSWORD: local-ci-only
+          POSTGRES_DB: review_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U review_ci -d review_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TEST_DATABASE_URL: postgresql://review_ci:local-ci-only@127.0.0.1:5432/review_ci?sslmode=disable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Test real PostgreSQL (not translator mocks)
+        run: python -m pytest -m postgres
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download checksum-pinned Gitleaks
+        env:
+          SCANNER_SHA256: fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz \
+            --output "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo "$SCANNER_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan all tracked files with redacted output
+        run: |
+          mkdir -p "$RUNNER_TEMP/secret-scan"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/secret-scan"
+          cd "$RUNNER_TEMP/secret-scan"
+          "$RUNNER_TEMP/gitleaks" dir . --config .gitleaks.toml --redact --no-banner
+
+  dependencies:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Resolve the actual production dependency set
+        run: |
+          python -m pip install pip-audit==2.9.0
+          python -m venv "$RUNNER_TEMP/runtime"
+          "$RUNNER_TEMP/runtime/bin/python" -m pip install -r requirements.txt -r requirements-slack.txt
+          "$RUNNER_TEMP/runtime/bin/python" -m pip freeze > "$RUNNER_TEMP/production-resolved.txt"
+      - name: Fail on known runtime vulnerabilities (no blanket exceptions)
+        run: python -m pip_audit -r "$RUNNER_TEMP/production-resolved.txt" --strict
+
+  docker:
+    name: Docker smoke
+    runs-on: ubuntu-latest
+    needs: [offline, quality, postgres, secrets, dependencies]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: docker build --file Dockerfile --tag bitunix-agent:${{ github.sha }} .
+      - name: Test CLI and finance bootstrap without exchange credentials
+        run: |
+          docker run --rm --network none bitunix-agent:${{ github.sha }} python -m bitunix_agent --help
+          docker run --rm --network none -e DRY_RUN=true bitunix-agent:${{ github.sha }} python -m bitunix_agent --finance --report summary --period all
