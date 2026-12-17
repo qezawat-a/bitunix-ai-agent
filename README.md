@@ -1,3 +1,6 @@
+[![Docker Image CI](https://github.com/qezawat-a/bitunix-ai-agent/actions/workflows/docker-image.yml/badge.svg)](https://github.com/qezawat-a/bitunix-ai-agent/actions/workflows/docker-image.yml)
+
+
 # Bitunix AI Futures Agent
 
 An AI trading agent wired into your Bitunix futures account. Talk to it on **Telegram**, **Slack**, the **terminal**, or from your own **Android app** over HTTP/WebSocket.
