@@ -186,7 +186,7 @@ OVERRIDES: dict[str, dict] = {
             "startTime was removed (changelog 2026-10-27). Query = endTime + limit counting backward; endTime candle excluded.",
             "time is the candle OPEN time; only closed candles are returned (changelog 2026-10-08).",
             "Live API returns newest first and time as a string; the client normalizes to oldest-first ints.",
-            "3m is not in the REST interval list but the live API serves it (verified 2026-11-28) and the WS kline docs list 3min; added at the user's request.",
+            "Documented deviation: 3m is not in the REST interval list, but the live API serves it (verified 2026-11-28) and the WS kline docs list 3min; kept at the user's request.",
         ],
     },
     "get_depth": {"enums": {"limit": DEPTH_LIMIT}},

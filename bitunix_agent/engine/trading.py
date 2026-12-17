@@ -260,6 +260,8 @@ class TradingEngine:
     # ------------------------------------------------------------------ TP/SL checks
     @staticmethod
     def check_tpsl(side: str, ref_price: Decimal, tp=None, sl=None, liq=None) -> list[str]:
+        # Codes per error table: 30007..30010 compare with average entry price, 30020..30023 and
+        # 30026..30034 compare with mark/last price, 30024/30025 compare with liquidation price.
         p = []
         if tp is not None:
             tp = D(tp)
@@ -372,7 +374,20 @@ class TradingEngine:
             common["effect"] = "GTC"
         # official HEDGE table: close long = side BUY + tradeSide CLOSE; close short = side SELL + tradeSide CLOSE (+ positionId)
         used = {**common, "side": "BUY" if is_long else "SELL", "tradeSide": "CLOSE", "positionId": pos["positionId"]}
-        res = await self.rest.place_order(**used)
+        try:
+            res = await self.rest.place_order(**used)
+        except BitunixAPIError as e:
+            if e.code not in (10002, 10008):
+                raise
+            # Fallback: opposite side + reduceOnly (the ONE_WAY close shape). A rejected request executes nothing.
+            alt = {**common, "side": "SELL" if is_long else "BUY", "reduceOnly": True}
+            log.warning("HEDGE close %s rejected with %s; retrying with opposite side + reduceOnly", pos["positionId"], e.code)
+            try:
+                res = await self.rest.place_order(**alt)
+            except BitunixAPIError:
+                raise e
+            return {"ok": True, "method": "place_order", "mode": "HEDGE", "fallback": True, "closed_qty": fmt_decimal(q),
+                    "of": str(pqty), "request": alt, "rejected_request": used, "result": res}
         return {"ok": True, "method": "place_order", "mode": "HEDGE", "closed_qty": fmt_decimal(q), "of": str(pqty), "request": used, "result": res}
 
     async def close_all(self, symbol: str | None = None) -> dict:

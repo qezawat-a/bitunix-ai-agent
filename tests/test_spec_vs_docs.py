@@ -15,6 +15,68 @@ ROOT = Path(__file__).resolve().parents[1]
 TXT = ROOT / "docs_snapshot" / "official_txt"
 URLS = (ROOT / "docs_snapshot" / "urls.txt").read_text().split()
 
+# Same mapping as tools/gen_spec.py TYPE_MAP: doc table type -> SPEC type.
+DOC_TYPES = {"string": "string", "String": "string", "int": "int", "int32": "int", "int64": "int",
+             "boolean": "bool", "bool": "bool", "list": "list", "decimal": "string", "long": "int", "integer": "int"}
+
+# Request params that differ from the doc table by design (each is an override in tools/gen_spec.py):
+# - cancel_orders: the table lists orderId/clientId at top level; the API expects them inside orderList items.
+# - modify_order: symbol is not in the table, but it is in the official request example.
+PARAM_DEVIATIONS = {
+    "cancel_orders": {"reparent": {"orderId": "orderList.orderId", "clientId": "orderList.clientId"}},
+    "modify_order": {"extra": {"symbol": {"type": "string", "required": False}}},
+}
+
+# Enum values exactly as the doc table rows list them (keyed by endpoint key, flat param name).
+STOP, OTYPE = ["MARK_PRICE", "LAST_PRICE"], ["LIMIT", "MARKET"]
+DOC_ENUMS = {
+    ("adjust_position_margin", "side"): ["LONG", "SHORT"],
+    ("change_margin_mode", "marginMode"): ["ISOLATION", "CROSS"],
+    ("change_position_mode", "positionMode"): ["ONE_WAY", "HEDGE"],
+    ("get_kline", "interval"): ["1m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"],
+    ("get_kline", "type"): ["LAST_PRICE", "MARK_PRICE"],
+    ("get_depth", "limit"): ["1", "5", "15", "50", "max"],
+    ("get_pending_orders", "status"): ["NEW", "PART_FILLED"],
+    ("get_history_orders", "status"): ["FILLED", "CANCELED", "PART_FILLED_CANCELED", "EXPIRED"],
+    ("get_history_orders", "type"): ["LIMIT", "MARKET"],
+    ("place_order", "side"): ["BUY", "SELL"],
+    ("place_order", "tradeSide"): ["OPEN", "CLOSE"],
+    ("place_order", "orderType"): OTYPE,
+    ("place_order", "effect"): ["IOC", "FOK", "GTC", "POST_ONLY"],
+    ("place_order", "tpStopType"): STOP,
+    ("place_order", "tpOrderType"): OTYPE,
+    ("place_order", "slStopType"): STOP,
+    ("place_order", "slOrderType"): OTYPE,
+    ("modify_order", "tpStopType"): STOP,
+    ("modify_order", "tpOrderType"): OTYPE,
+    ("modify_order", "slStopType"): STOP,
+    ("modify_order", "slOrderType"): OTYPE,
+    ("place_tpsl_order", "tpStopType"): STOP,
+    ("place_tpsl_order", "slStopType"): STOP,
+    ("place_tpsl_order", "tpOrderType"): OTYPE,
+    ("place_tpsl_order", "slOrderType"): OTYPE,
+    ("modify_tpsl_order", "tpStopType"): STOP,
+    ("modify_tpsl_order", "slStopType"): STOP,
+    ("modify_tpsl_order", "tpOrderType"): OTYPE,
+    ("modify_tpsl_order", "slOrderType"): OTYPE,
+    ("place_position_tpsl_order", "tpStopType"): STOP,
+    ("place_position_tpsl_order", "slStopType"): STOP,
+    ("modify_position_tpsl_order", "tpStopType"): STOP,
+    ("modify_position_tpsl_order", "slStopType"): STOP,
+    ("batch_order", "orderList.side"): ["BUY", "SELL"],
+    ("batch_order", "orderList.tradeSide"): ["OPEN", "CLOSE"],
+    ("batch_order", "orderList.orderType"): OTYPE,
+    ("batch_order", "orderList.effect"): ["IOC", "FOK", "GTC", "POST_ONLY"],
+    ("batch_order", "orderList.tpStopType"): STOP,
+    ("batch_order", "orderList.tpOrderType"): OTYPE,
+    ("batch_order", "orderList.slStopType"): STOP,
+    ("batch_order", "orderList.slOrderType"): OTYPE,
+}
+
+# Documented deviation: REST get_kline also accepts "3m". The REST table does not list it, but the live
+# API serves it (verified 2026-11-28) and the WS kline docs list 3min. Kept at the user's request.
+ENUM_DEVIATIONS = {("get_kline", "interval"): ["3m"]}
+
 
 def tables(stem):
     t = (TXT / f"{stem}.txt").read_text()
@@ -26,13 +88,31 @@ def tables(stem):
 
 
 def flat(params, prefix=""):
+    """Top-level params and their children under the dotted name (parent.child)."""
     names = {}
     for p in params:
-        names[p["name"]] = p
+        names[prefix + p["name"]] = p
         for c in p.get("children", []):
-            names[c["name"]] = c
-            names[f"{p['name']}.{c['name']}"] = c
+            names[f"{prefix}{p['name']}.{c['name']}"] = c
     return names
+
+
+def parse_doc_params(tbl):
+    """Doc request table -> {flat name: {type, required, description}}, same names as flat()."""
+    out, parent = {}, None
+    for row in tbl[1:]:
+        name = row[0].strip()
+        if not name:
+            continue
+        typ = DOC_TYPES.get(row[1].strip(), row[1].strip()) if len(row) > 1 else ""
+        required = row[2].strip().lower() == "true" if len(row) > 2 else False
+        desc = " | ".join(row[3:]) if len(row) > 3 else ""
+        if name.startswith(">"):
+            name = f"{parent}.{name.lstrip('>').strip()}"
+        elif typ == "list":
+            parent = name
+        out[name] = {"type": typ, "required": required, "description": desc}
+    return out
 
 
 REST_STEMS = [u.split("/futures/")[1].replace(".html", "").replace("/", "__") for u in URLS
@@ -54,28 +134,44 @@ def test_endpoint_matches_doc(stem):
     assert (ep["method"], ep["path"]) == (m.group(1), m.group(2))
     rl = re.search(r"Rate Limit:\s*(\d+) req/sec/(uid|ip)", text, re.I)
     assert ep["rate_limit"] == {"per_sec": int(rl.group(1)), "scope": rl.group(2).lower()}
-    names = flat(ep["params"])
+    spec_params = flat(ep["params"])
     req_tbl = tbls[0] if "Request Parameters" in text.split("[TABLE]")[0][-120:] else None
     if req_tbl:
-        for row in req_tbl[1:]:
-            name = row[0].lstrip(">").strip()
-            assert name in names, f"{stem}: request param {name} missing from code"
-            doc_req = row[2].strip().lower() == "true"
-            assert names[name]["doc_required"] == doc_req, f"{stem}.{name} required flag differs"
-    resp_names = {r["name"] for r in ep["response"]}
-    resp_tbl = tbls[-1]
+        doc_params = parse_doc_params(req_tbl)
+        dev = PARAM_DEVIATIONS.get(ep["key"], {})
+        for old, new in dev.get("reparent", {}).items():
+            doc_params[new] = doc_params.pop(old)
+        doc_params.update(dev.get("extra", {}))
+        # Exact set equality both ways: no param missing from code, no extra param in code.
+        assert set(doc_params) == set(spec_params), \
+            f"{stem}: code-only {sorted(set(spec_params) - set(doc_params))}, doc-only {sorted(set(doc_params) - set(spec_params))}"
+        for name, sp in spec_params.items():
+            dp = doc_params[name]
+            assert sp["doc_required"] == dp["required"], f"{stem}.{name}: required flag differs"
+            assert sp["type"] == dp["type"], f"{stem}.{name}: type {sp['type']} != doc {dp['type']}"
+            for value in sp.get("enum", []):
+                if value in ENUM_DEVIATIONS.get((ep["key"], name), []):
+                    continue
+                assert value in dp["description"], f"{stem}.{name}: enum value {value} is not in the doc row"
     if "Response Parameters" in text:
-        for row in resp_tbl[1:]:
-            if row[0] and row[0] != "N/A":
-                assert row[0] in resp_names, f"{stem}: response field {row[0]} missing"
+        doc_resp = {r[0].strip(): DOC_TYPES.get(r[1].strip(), r[1].strip()) if len(r) > 1 else ""
+                    for r in tbls[-1][1:] if r and r[0].strip() and r[0].strip() != "N/A"}
+        spec_resp = {r["name"]: r["type"] for r in ep["response"]}
+        # Exact set equality both ways, plus the documented type of every field.
+        assert set(doc_resp) == set(spec_resp), \
+            f"{stem}: code-only {sorted(set(spec_resp) - set(doc_resp))}, doc-only {sorted(set(doc_resp) - set(spec_resp))}"
+        for name, typ in spec_resp.items():
+            assert typ == doc_resp[name], f"{stem}.{name}: response type {typ} != doc {doc_resp[name]}"
 
 
-def test_enums_are_documented_values():
-    corpus = " ".join(p.read_text() for p in TXT.glob("*.txt"))
-    for ep in SPEC.values():
-        for p in list(flat(ep["params"]).values()):
-            for e in p.get("enum", []):
-                assert e in corpus, f"enum value {e} not in docs"
+def test_enums_match_docs_exactly():
+    spec_enums = {(ep["key"], name): p["enum"] for ep in SPEC.values()
+                  for name, p in flat(ep["params"]).items() if p.get("enum")}
+    assert set(spec_enums) == set(DOC_ENUMS)
+    for key, values in spec_enums.items():
+        assert len(values) == len(set(values)), f"{key}: duplicate enum value"
+        expected = set(DOC_ENUMS[key]) | set(ENUM_DEVIATIONS.get(key, []))
+        assert set(values) == expected, f"{key}: enum {values} != docs {DOC_ENUMS[key]} + deviations {ENUM_DEVIATIONS.get(key, [])}"
 
 
 def test_every_error_code():

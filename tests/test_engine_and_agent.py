@@ -61,6 +61,20 @@ async def test_hedge_partial_close_uses_documented_params():
 
 
 @pytest.mark.asyncio
+async def test_hedge_close_retries_with_opposite_side_on_parameter_error():
+    fx, rest, eng = make("HEDGE")
+    fx.positions = [{"positionId": "p1", "symbol": "BTCUSDT", "qty": "0.1", "side": "LONG", "positionMode": "HEDGE"}]
+    fx.reject_first_close = True
+    r = await eng.close_position(symbol="BTCUSDT", percent=50)
+    assert r["ok"] and r["fallback"] is True
+    calls = posts(fx, "/place_order")
+    assert len(calls) == 2
+    assert calls[0]["tradeSide"] == "CLOSE" and calls[0]["side"] == "BUY" and calls[0]["positionId"] == "p1"
+    assert calls[1]["side"] == "SELL" and calls[1]["reduceOnly"] is True and "tradeSide" not in calls[1]
+    assert calls[1]["qty"] == "0.05"
+
+
+@pytest.mark.asyncio
 async def test_full_close_uses_flash_close():
     fx, rest, eng = make()
     fx.positions = [{"positionId": "p9", "symbol": "BTCUSDT", "qty": "0.1", "side": "SHORT", "positionMode": "HEDGE"}]
@@ -150,6 +164,46 @@ async def test_agent_tool_error_is_fed_back_not_raised():
     await agent.stop()
 
 
+def test_ws_unsubscribe_sends_only_ch():
+    import asyncio
+    from bitunix_agent.exchange.ws import _Conn
+    ws = BitunixWS()
+    async def run():
+        c = _Conn("ws://test", "t", ws)
+        sent = []
+        async def fake_send(msg):
+            sent.append(msg)
+        c.send = fake_send
+        await c._send_subs("unsubscribe", [{"symbol": "BTCUSDT", "ch": "market_kline_1min"}])
+        return sent
+    sent = asyncio.run(run())
+    assert sent == [{"op": "unsubscribe", "args": [{"symbol": "BTCUSDT", "ch": "market_kline_1min"}]}]
+
+
+def test_ws_login_failure_is_not_silent():
+    import asyncio
+    from bitunix_agent.exchange.ws import _Conn
+    ws = BitunixWS("key", "secret")
+    async def run(fail: bool):
+        conn = _Conn("ws://test", "private", ws, private=True)
+        class Sock:
+            async def send(self, raw):
+                if fail:
+                    await ws._dispatch(json.dumps({"op": "login", "code": 10004, "msg": "Invalid API Key"}), conn)
+                else:
+                    await ws._dispatch(json.dumps({"op": "login", "code": 0, "msg": "Success"}), conn)
+        conn.ws = Sock()
+        if fail:
+            with pytest.raises(ConnectionError, match="login failed"):
+                await asyncio.wait_for(conn._login(), 1)
+            return conn.login_error
+        await asyncio.wait_for(conn._login(), 1)
+        assert conn.logged_in.is_set() and conn.login_error is None
+    err = asyncio.run(run(True))
+    assert "Invalid API Key" in err
+    asyncio.run(run(False))
+
+
 def test_ws_dispatch_official_samples():
     import asyncio
     ws = BitunixWS()
@@ -165,6 +219,10 @@ def test_ws_dispatch_official_samples():
         C.private = True
         await ws._dispatch(json.dumps({"ch": "tpsl", "ts": 1, "data": {"event": "CREATE", "status": "NEW", "orderId": "t", "positionId": "p"}}), C)
         await ws._dispatch(json.dumps({"ch": "position", "ts": 1, "data": {"event": "OPEN", "positionId": "p", "qty": "1"}}), C)
+        await ws._dispatch(json.dumps({"ch": "order", "ts": 1, "data": {"event": "UPDATE", "orderId": "o1", "orderStatus": "NEW"}}), C)
+        assert "o1" in ws.orders
+        await ws._dispatch(json.dumps({"ch": "order", "ts": 2, "data": {"event": "UPDATE", "orderId": "o1", "orderStatus": "EXPIRED"}}), C)
+        assert "o1" not in ws.orders
     asyncio.run(run())
     assert ws.best_bid_ask("BTCUSDT") == ("68650.9", "68651")
     assert ws.prices["BTCUSDT"]["mp"] == "10000"

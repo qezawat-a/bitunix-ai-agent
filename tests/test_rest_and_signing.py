@@ -172,6 +172,9 @@ def test_validation_rules():
     assert validate("change_margin_mode", {"marginMode": "isolated", "symbol": "btcusdt", "marginCoin": "usdt"}) == \
         {"marginMode": "ISOLATION", "symbol": "BTCUSDT", "marginCoin": "USDT"}
     assert validate("adjust_position_margin", {"symbol": "BTCUSDT", "marginCoin": "USDT", "amount": -100, "side": "long"})["amount"] == "-100"
+    with pytest.raises(ValidationError, match="reduceOnly must be of type bool"):
+        validate("place_order", {"symbol": "BTCUSDT", "qty": "1", "side": "BUY", "orderType": "MARKET", "reduceOnly": 2})
+    assert validate("place_order", {"symbol": "BTCUSDT", "qty": "1", "side": "BUY", "orderType": "MARKET", "reduceOnly": "true"})["reduceOnly"] is True
 
 
 @pytest.mark.asyncio
@@ -193,7 +196,8 @@ async def test_kline_normalized_oldest_first():
 
 
 def test_kline_3m_allowed():
-    # 3m is served live (2026-11-28) and listed in the WS kline docs as 3min; added at the user's request.
+    # Documented deviation: 3m is not in the REST interval list, but the live API serves it (2026-11-28)
+    # and the WS kline docs list 3min. Kept at the user's request.
     validate("get_kline", {"symbol": "BTCUSDT", "interval": "3m"})
     from bitunix_agent.exchange.constants import ws_kline_channel
     assert ws_kline_channel("3m") == "market_kline_3min"

@@ -226,7 +226,7 @@ class GeneratedEndpoints:
         Note: startTime was removed (changelog 2026-10-27). Query = endTime + limit counting backward; endTime candle excluded.
         Note: time is the candle OPEN time; only closed candles are returned (changelog 2026-10-08).
         Note: Live API returns newest first and time as a string; the client normalizes to oldest-first ints.
-        Note: 3m is not in the REST interval list but the live API serves it (verified 2026-11-28) and the WS kline docs list 3min; added at the user's request.
+        Note: Documented deviation: 3m is not in the REST interval list, but the live API serves it (verified 2026-11-28) and the WS kline docs list 3min; kept at the user's request.
         """
         params = {'symbol': symbol, 'endTime': endTime, 'interval': interval, 'limit': limit, 'type': type}
         return await self.call('get_kline', {k: v for k, v in params.items() if v is not None})

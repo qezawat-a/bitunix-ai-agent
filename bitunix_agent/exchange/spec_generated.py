@@ -639,8 +639,8 @@ SPEC = {'cancel_tpsl_order': {'key': 'cancel_tpsl_order',
                          'excluded.',
                          'time is the candle OPEN time; only closed candles are returned (changelog 2026-10-08).',
                          'Live API returns newest first and time as a string; the client normalizes to oldest-first ints.',
-                         '3m is not in the REST interval list but the live API serves it (verified 2026-11-28) and the WS kline docs list '
-                         "3min; added at the user's request."]},
+                         'Documented deviation: 3m is not in the REST interval list, but the live API serves it (verified 2026-11-28) and '
+                         "the WS kline docs list 3min; kept at the user's request."]},
  'get_funding_rate': {'key': 'get_funding_rate',
                       'title': 'market__get_funding_rate',
                       'method': 'GET',

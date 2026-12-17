@@ -76,6 +76,8 @@ class _Conn:
         self.throttle = _Throttle(WS_MAX_MESSAGES_PER_SEC)
         self.connected = asyncio.Event()
         self.logged_in = asyncio.Event()
+        self.login_result = asyncio.Event()  # set when the private login succeeds or fails
+        self.login_error: str | None = None
         self._task: asyncio.Task | None = None
         self._stop = False
         self.last_msg = 0.0
@@ -125,6 +127,8 @@ class _Conn:
                 log.warning("ws %s error: %r", self.name, e)
             self.connected.clear()
             self.logged_in.clear()
+            self.login_result.clear()
+            self.login_error = None
             if self._stop:
                 break
             await asyncio.sleep(backoff)
@@ -139,23 +143,26 @@ class _Conn:
                 return
 
     async def _login(self):
+        self.login_error = None
         await self.throttle.wait()
         args = ws_login_args(self.owner.api_key, self.owner.secret_key)
         await self.ws.send(json.dumps({"op": "login", "args": [args]}, separators=(",", ":")))
-        # official demo subscribes after a short delay; we wait for the login ack or 2 s
+        # Wait for the login ack. A failed or missing ack raises, so the socket closes and
+        # the reconnect loop retries instead of staying connected without private data.
         try:
-            await asyncio.wait_for(self.logged_in.wait(), 2)
+            await asyncio.wait_for(self.login_result.wait(), 2)
         except asyncio.TimeoutError:
-            pass
+            log.error("ws %s login timed out: no login response in 2 s", self.name)
+            raise ConnectionError("private websocket login timed out") from None
+        if self.login_error:
+            log.error("ws %s login failed: %s", self.name, self.login_error)
+            raise ConnectionError(f"private websocket login failed: {self.login_error}")
 
     async def _send_subs(self, op: str, args: list[dict]):
-        # several args fit in one message; chunk to keep messages small
+        # several args fit in one message; chunk to keep messages small.
+        # The docs table lists "ch" for unsubscribe (the example shows "channel"): send only "ch".
         for i in range(0, len(args), 50):
-            chunk = args[i:i + 50]
-            if op == "unsubscribe":
-                # the unsubscribe example in the docs uses "channel" while the table uses "ch": send both
-                chunk = [{**a, "channel": a["ch"]} for a in chunk]
-            await self.send({"op": op, "args": chunk})
+            await self.send({"op": op, "args": args[i:i + 50]})
 
 
 class BitunixWS:
@@ -298,13 +305,27 @@ class BitunixWS:
         if op == "ping":
             return
         if op == "login" or (conn.private and msg.get("event") == "login") or (op and "login" in str(op)):
-            conn.logged_in.set()
-            log.info("ws private login response: %s", str(msg)[:200])
+            code = msg.get("code")
+            ok = code in (None, 0, "0") and msg.get("success") is not False
+            if ok:
+                conn.logged_in.set()
+                log.info("ws private login response: %s", str(msg)[:200])
+            else:
+                conn.login_error = str(msg.get("msg") or msg)[:200]
+                log.warning("ws private login failed: %s", conn.login_error)
+            conn.login_result.set()
             return
         ch = msg.get("ch")
         if not ch:
-            if conn.private and not conn.logged_in.is_set() and msg.get("code") in (0, "0"):
-                conn.logged_in.set()
+            if conn.private and not conn.logged_in.is_set():
+                code = msg.get("code")
+                if code in (0, "0"):
+                    conn.logged_in.set()
+                    conn.login_result.set()
+                elif code is not None and msg.get("msg"):
+                    conn.login_error = f"{code}: {msg.get('msg')}"[:200]
+                    log.warning("ws private login failed: %s", conn.login_error)
+                    conn.login_result.set()
             log.debug("ws non-channel msg: %s", str(msg)[:300])
             return
         if conn.private:
@@ -377,7 +398,7 @@ class BitunixWS:
             oid = (data or {}).get("orderId")
             if oid:
                 d = {**data, "ctime_ms": parse_ws_time(data.get("ctime")), "mtime_ms": parse_ws_time(data.get("mtime")), "ts": ts}
-                if data.get("event") == "CLOSE" or data.get("orderStatus") in ("FILLED", "CANCELED", "PART_FILLED_CANCELED"):
+                if data.get("event") == "CLOSE" or data.get("orderStatus") in ("FILLED", "CANCELED", "PART_FILLED_CANCELED", "EXPIRED"):
                     self.orders.pop(oid, None)
                 else:
                     self.orders[oid] = {**self.orders.get(oid, {}), **d}

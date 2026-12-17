@@ -21,7 +21,7 @@ Built straight from the official Bitunix futures docs (snapshot of all 50 pages 
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
 cp .env.example .env                                    # fill in keys
-pytest                                                  # 111 tests, offline + live public API
+pytest                                                  # 183 tests, offline + live public API
 python -m bitunix_agent --check                         # verifies keys, signature, permissions
 python -m bitunix_agent --cli                           # chat in the terminal
 python -m bitunix_agent                                 # Telegram + Slack + HTTP API together
@@ -78,8 +78,9 @@ Verified against the live API on 2026-11-26:
 - TP/SL stop types: table says `MARK_PRICE`/`LAST_PRICE`, some examples say `MARK`/`LAST` → both accepted, full names sent.
 - `cancel_orders` table lists `orderId/clientId` at top level; they belong inside `orderList` items.
 - `cancel_all_orders` returns `orderId` while the table says `id` → both keys provided.
-- WS `unsubscribe` example uses `channel`, table uses `ch` → both sent.
-- HEDGE close follows the official table (close long = `BUY`+`CLOSE`+`positionId`); ONE_WAY close uses the opposite side + `reduceOnly`. If Bitunix rejects the shape with a parameter error, the engine retries with the other documented form (a rejected request executes nothing).
+- WS `unsubscribe`: the example uses `channel`, the table uses `ch` → only the table form `ch` is sent.
+- `get_kline` REST interval `3m`: not in the docs table, but the live API serves it and the WS kline docs list `3min` → kept as a documented deviation (see the note in `spec_generated.py`).
+- HEDGE close follows the official table (close long = `BUY`+`CLOSE`+`positionId`). If Bitunix rejects it with `10002` or `10008`, the engine retries with the opposite side + `reduceOnly=true` (a rejected request executes nothing).
 
 ## When Bitunix updates the docs
 ```bash

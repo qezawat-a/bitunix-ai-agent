@@ -75,12 +75,16 @@ def _coerce(p: dict, value: Any, path: str, problems: list[str]) -> Any:
                 raise ValueError
             value = int(Decimal(str(value)))
         elif t == "bool":
-            if isinstance(value, str):
+            if isinstance(value, bool):
+                pass
+            elif isinstance(value, str):
                 if value.lower() not in ("true", "false", "1", "0", "yes", "no"):
                     raise ValueError
                 value = value.lower() in ("true", "1", "yes")
-            else:
+            elif isinstance(value, (int, float)) and value in (0, 1):
                 value = bool(value)
+            else:
+                raise ValueError
         elif t == "list":
             if not isinstance(value, (list, tuple)):
                 raise ValueError
@@ -173,14 +177,15 @@ def _check_rules(rules: list[dict], obj: dict, problems: list[str], position_mod
             if v and len(str(v).split(",")) > r["value"]:
                 problems.append(f"{r['field']} has more than {r['value']} entries")
         elif kind == "hedge_required":
+            # A reduce-only close uses the opposite side + reduceOnly and has no tradeSide.
             if position_mode == "HEDGE":
                 field = r["field"]
                 if "." in field:
                     lst, _, leaf = field.partition(".")
                     for i, it in enumerate(obj.get(lst) or []):
-                        if not it.get(leaf):
+                        if not it.get(leaf) and not it.get("reduceOnly"):
                             problems.append(f"{lst}[{i}].{leaf} is required in HEDGE mode (OPEN or CLOSE)")
-                elif not obj.get(field):
+                elif not obj.get(field) and not obj.get("reduceOnly"):
                     problems.append(f"{field} is required in HEDGE mode (OPEN or CLOSE)")
 
 
