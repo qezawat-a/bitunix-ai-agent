@@ -8,6 +8,7 @@
 - auto reconnect with backoff, re-login and re-subscribe
 - live state store (tickers, mark/index/funding, klines, order books, trades, balance, positions, orders, tpsl)
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -23,8 +24,17 @@ from typing import Any, Awaitable, Callable
 
 import websockets
 
-from .constants import (INTERVAL_MS, TPSL_EVENT_STATUS_MEANING, WS_KLINE_CHANNELS, WS_MAX_CHANNELS_PER_CONNECTION,
-                        WS_MAX_MESSAGES_PER_SEC, WS_PRIVATE_URL, WS_PUBLIC_CHANNELS, WS_PUBLIC_URL, ws_kline_channel)
+from .constants import (
+    INTERVAL_MS,
+    TPSL_EVENT_STATUS_MEANING,
+    WS_KLINE_CHANNELS,
+    WS_MAX_CHANNELS_PER_CONNECTION,
+    WS_MAX_MESSAGES_PER_SEC,
+    WS_PRIVATE_URL,
+    WS_PUBLIC_CHANNELS,
+    WS_PUBLIC_URL,
+    ws_kline_channel,
+)
 from .signing import ws_login_args
 
 log = logging.getLogger("bitunix.ws")
@@ -185,8 +195,13 @@ class _Conn:
             self.consecutive_login_failures += 1
             self.last_login_error = self.login_error or "login transport failure"
             logger = log.error if self.consecutive_login_failures >= 5 else log.warning
-            logger("ws %s login failure: %s (consecutive=%d, total=%d)",
-                   self.name, self.last_login_error, self.consecutive_login_failures, self.login_failures)
+            logger(
+                "ws %s login failure: %s (consecutive=%d, total=%d)",
+                self.name,
+                self.last_login_error,
+                self.consecutive_login_failures,
+                self.login_failures,
+            )
             raise
         else:
             self.consecutive_login_failures = 0
@@ -196,13 +211,23 @@ class _Conn:
         # several args fit in one message; chunk to keep messages small.
         # The docs table lists "ch" for unsubscribe (the example shows "channel"): send only "ch".
         for i in range(0, len(args), 50):
-            await self.send({"op": op, "args": args[i:i + 50]})
+            await self.send({"op": op, "args": args[i : i + 50]})
 
 
 class BitunixWS:
-    def __init__(self, api_key: str = "", secret_key: str = "", *, public_url: str = WS_PUBLIC_URL,
-                 private_url: str = WS_PRIVATE_URL, ping_interval: float = 15.0, proxy: Any = None,
-                 kline_history: int = 500, trade_history: int = 500, login_timeout: float = 10.0):
+    def __init__(
+        self,
+        api_key: str = "",
+        secret_key: str = "",
+        *,
+        public_url: str = WS_PUBLIC_URL,
+        private_url: str = WS_PRIVATE_URL,
+        ping_interval: float = 15.0,
+        proxy: Any = None,
+        kline_history: int = 500,
+        trade_history: int = 500,
+        login_timeout: float = 10.0,
+    ):
         if not math.isfinite(login_timeout) or login_timeout <= 0:
             raise ValueError("login_timeout must be positive and finite")
         self.login_timeout = login_timeout
@@ -214,11 +239,13 @@ class BitunixWS:
         self._private: _Conn | None = None
         self._handlers: dict[str, list[Handler]] = collections.defaultdict(list)
         # ----- live state
-        self.tickers: dict[str, dict] = {}       # tickers + ticker channels
-        self.prices: dict[str, dict] = {}        # price channel: mp/ip/fr/ft/nft
+        self.tickers: dict[str, dict] = {}  # tickers + ticker channels
+        self.prices: dict[str, dict] = {}  # price channel: mp/ip/fr/ft/nft
         self.klines: dict[tuple[str, str], dict] = {}
         self.books: dict[tuple[str, str], dict] = {}
-        self.trades: dict[str, collections.deque] = collections.defaultdict(lambda: collections.deque(maxlen=trade_history))
+        self.trades: dict[str, collections.deque] = collections.defaultdict(
+            lambda: collections.deque(maxlen=trade_history)
+        )
         self.balance: dict[str, dict] = {}
         self.positions: dict[str, dict] = {}
         self.orders: dict[str, dict] = {}
@@ -251,8 +278,12 @@ class BitunixWS:
         # kline: unsubscribe other intervals for this symbol first (official requirement)
         if ch in WS_KLINE_CHANNELS:
             for c in self._public:
-                for (s, other) in list(c.subs):
-                    if s == key[0] and other in WS_KLINE_CHANNELS and other.split("_kline_")[0] == ch.split("_kline_")[0]:
+                for s, other in list(c.subs):
+                    if (
+                        s == key[0]
+                        and other in WS_KLINE_CHANNELS
+                        and other.split("_kline_")[0] == ch.split("_kline_")[0]
+                    ):
                         await self.unsubscribe(s, other)
         c = self._shard_for_new()
         arg = {"symbol": key[0], "ch": ch}
@@ -274,12 +305,21 @@ class BitunixWS:
             t = int(ts) if ts is not None else None
         except (TypeError, ValueError):
             t = None
-        return {"time": t - t % ms if t is not None and ms else t, "open": k.get("o"), "high": k.get("h"),
-                "low": k.get("l"), "close": k.get("c"), "baseVol": k.get("b") or "0", "quoteVol": k.get("q"),
-                "ts": ts, "source": "ws"}
+        return {
+            "time": t - t % ms if t is not None and ms else t,
+            "open": k.get("o"),
+            "high": k.get("h"),
+            "low": k.get("l"),
+            "close": k.get("c"),
+            "baseVol": k.get("b") or "0",
+            "quoteVol": k.get("q"),
+            "ts": ts,
+            "source": "ws",
+        }
 
-    async def wait_live_kline(self, symbol: str, interval: str, price_type: str = "market",
-                              timeout: float = 1.0) -> dict | None:
+    async def wait_live_kline(
+        self, symbol: str, interval: str, price_type: str = "market", timeout: float = 1.0
+    ) -> dict | None:
         """Subscribe the kline channel and wait for a fresh forming candle (the exchange pushes a snapshot at once)."""
         await self.subscribe_kline(symbol, interval, price_type)
         ms = INTERVAL_MS.get(interval, 60_000)
@@ -325,17 +365,42 @@ class BitunixWS:
 
     def status(self) -> dict:
         return {
-            "public_connections": [{"name": c.name, "connected": c.connected.is_set(), "channels": len(c.subs),
-                                    "last_msg_age_s": round(time.time() - c.last_msg, 1) if c.last_msg else None} for c in self._public],
-            "private": None if not self._private else {"connected": self._private.connected.is_set(),
-                                                       "logged_in": self._private.logged_in.is_set(),
-                                                       "login_failures_total": self._private.login_failures,
-                                                       "consecutive_login_failures": self._private.consecutive_login_failures,
-                                                       "last_login_error": self._private.last_login_error,
-                                                       "last_msg_age_s": round(time.time() - self._private.last_msg, 1) if self._private.last_msg else None},
+            "public_connections": [
+                {
+                    "name": c.name,
+                    "connected": c.connected.is_set(),
+                    "channels": len(c.subs),
+                    "last_msg_age_s": round(time.time() - c.last_msg, 1) if c.last_msg else None,
+                }
+                for c in self._public
+            ],
+            "private": None
+            if not self._private
+            else {
+                "connected": self._private.connected.is_set(),
+                "logged_in": self._private.logged_in.is_set(),
+                "login_failures_total": self._private.login_failures,
+                "consecutive_login_failures": self._private.consecutive_login_failures,
+                "last_login_error": self._private.last_login_error,
+                "last_msg_age_s": round(time.time() - self._private.last_msg, 1) if self._private.last_msg else None,
+            },
         }
 
     # ------------------------------------------------------------------ dispatch
+
+    @staticmethod
+    def _login_rejection(code) -> str:
+        # Documented Bitunix codes: 10004 = IP not in the apikey IP whitelist,
+        # 10007 = signature error. Numeric codes are safe to expose; message
+        # payloads are not, because they can echo credentials.
+        if code in (10004, "10004"):
+            return "login rejected (10004): deployment IP is not in the API key IP whitelist"
+        if code in (10007, "10007"):
+            return "login rejected (10007): signature error (check API key/secret and clock sync)"
+        if code is None:
+            return "login acknowledgement rejected"
+        return f"login acknowledgement rejected (code={code})"
+
     async def _dispatch(self, raw: str | bytes, conn: _Conn):
         try:
             msg = json.loads(raw)
@@ -353,7 +418,7 @@ class BitunixWS:
                 conn.logged_in.set()
                 log.info("ws private login acknowledged")
             else:
-                conn.login_error = "Invalid API Key" if code in (10004, "10004") else "login acknowledgement rejected"
+                conn.login_error = self._login_rejection(code)
                 log.warning("ws private login rejected")
             conn.login_result.set()
             return
@@ -367,7 +432,7 @@ class BitunixWS:
                     conn.logged_in.set()
                     conn.login_result.set()
                 elif code is not None:
-                    conn.login_error = "Invalid API Key" if code in (10004, "10004") else "login acknowledgement rejected"
+                    conn.login_error = self._login_rejection(code)
                     conn.login_result.set()
             return
         if conn.private and not conn.logged_in.is_set():
@@ -422,8 +487,11 @@ class BitunixWS:
                             book[field][str(p)] = str(q)
                 book["ts"] = ts
             else:
-                self.books[key] = {"asks": {str(p): str(q) for p, q in (data or {}).get("a", [])},
-                                   "bids": {str(p): str(q) for p, q in (data or {}).get("b", [])}, "ts": ts}
+                self.books[key] = {
+                    "asks": {str(p): str(q) for p, q in (data or {}).get("a", [])},
+                    "bids": {str(p): str(q) for p, q in (data or {}).get("b", [])},
+                    "ts": ts,
+                }
             return "depth"
         if ch == "balance":
             coin = (data or {}).get("coin", "USDT")
@@ -440,8 +508,18 @@ class BitunixWS:
         if ch == "order":
             oid = (data or {}).get("orderId")
             if oid:
-                d = {**data, "ctime_ms": parse_ws_time(data.get("ctime")), "mtime_ms": parse_ws_time(data.get("mtime")), "ts": ts}
-                if data.get("event") == "CLOSE" or data.get("orderStatus") in ("FILLED", "CANCELED", "PART_FILLED_CANCELED", "EXPIRED"):
+                d = {
+                    **data,
+                    "ctime_ms": parse_ws_time(data.get("ctime")),
+                    "mtime_ms": parse_ws_time(data.get("mtime")),
+                    "ts": ts,
+                }
+                if data.get("event") == "CLOSE" or data.get("orderStatus") in (
+                    "FILLED",
+                    "CANCELED",
+                    "PART_FILLED_CANCELED",
+                    "EXPIRED",
+                ):
                     self.orders.pop(oid, None)
                 else:
                     self.orders[oid] = {**self.orders.get(oid, {}), **d}

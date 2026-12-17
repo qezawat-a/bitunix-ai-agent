@@ -202,6 +202,26 @@ async def test_supported_login_ack_shapes(ack):
     assert conn.login_result.is_set()
 
 
+@pytest.mark.parametrize(
+    "code,message",
+    [
+        (10004, "IP whitelist"),
+        ("10004", "IP whitelist"),
+        (10007, "signature error"),
+        ("10007", "signature error"),
+        (401, "code=401"),
+        (None, "login acknowledgement rejected"),
+    ],
+)
+async def test_rejection_codes_map_to_documented_causes(code, message):
+    owner = BitunixWS()
+    conn = private_connection(owner)
+    await owner._dispatch(json.dumps({"op": "login", "code": code}), conn)
+    assert not conn.logged_in.is_set()
+    assert conn.login_result.is_set()
+    assert message in conn.login_error
+
+
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
 def test_client_rejects_invalid_timeout(value):
     with pytest.raises(ValueError, match="positive and finite"):

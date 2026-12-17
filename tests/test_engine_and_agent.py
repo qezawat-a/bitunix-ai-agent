@@ -189,7 +189,7 @@ def test_ws_login_failure_is_not_silent():
         class Sock:
             async def send(self, raw):
                 if fail:
-                    await ws._dispatch(json.dumps({"op": "login", "code": 10004, "msg": "Invalid API Key"}), conn)
+                    await ws._dispatch(json.dumps({"op": "login", "code": 10004, "msg": "The current ip is not in the apikey ip whitelist"}), conn)
                 else:
                     await ws._dispatch(json.dumps({"op": "login", "code": 0, "msg": "Success"}), conn)
         conn.ws = Sock()
@@ -200,7 +200,7 @@ def test_ws_login_failure_is_not_silent():
         await asyncio.wait_for(conn._login(), 1)
         assert conn.logged_in.is_set() and conn.login_error is None
     err = asyncio.run(run(True))
-    assert "Invalid API Key" in err
+    assert "10004" in err and "IP whitelist" in err
     asyncio.run(run(False))
 
 
