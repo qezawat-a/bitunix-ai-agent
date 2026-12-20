@@ -353,14 +353,26 @@ class TradingEngine:
                              percent: float | None = None, qty=None, order_type: str = "MARKET", price=None) -> dict:
         symbol = normalize_symbol(symbol)
         pos = await self.find_position(symbol, side, position_id)
+        if not pos and position_id:
+            # A stale position id (from an old message or a previous fill) must not make a real
+            # position unclosable: fall back to symbol+side only when that is unambiguous.
+            ps = await self.positions(symbol)
+            if side:
+                ps = [p for p in ps if pos_direction(p) == direction(side)]
+            if len(ps) == 1:
+                pos = ps[0]
         if not pos:
-            return {"ok": False, "problems": [f"No open position on {symbol}" + (f" side {side}" if side else "")],
-                    "hint": "Check get_pending_positions."}
-        rules = await self.symbols.get(symbol)
+            open_ps = await self.positions(symbol)
+            return {"ok": False, "problems": [f"No open position on {symbol}" + (f" side {side}" if side else "")
+                                              + (f" with positionId {position_id}" if position_id else "")],
+                    "open_positions": [{"positionId": p.get("positionId"), "side": pos_direction(p), "qty": p.get("qty")}
+                                       for p in open_ps],
+                    "hint": "Retry with one of the positionId values above, or with symbol+side only."}
         pqty = D(pos["qty"])
         if qty is None and (percent is None or float(percent) >= 100) and order_type.upper() == "MARKET":
             res = await self.rest.flash_close_position(positionId=pos["positionId"])
             return {"ok": True, "method": "flash_close_position", "position": pos, "result": res}
+        rules = await self.symbols.get(symbol)
         q = D(qty) if qty is not None else pqty * D(percent) / 100
         q = min(rules.round_qty(q, "down"), pqty)
         if q <= 0:
@@ -376,8 +388,23 @@ class TradingEngine:
         return {"ok": True, "method": "place_order", "mode": "HEDGE", "closed_qty": fmt_decimal(q), "of": str(pqty), "request": used, "result": res}
 
     async def close_all(self, symbol: str | None = None) -> dict:
+        """Close every open position. The exchange close-all endpoint rejects some accounts with a
+        bare parameter error, so anything it leaves open is flash-closed per position afterwards."""
         kw = {"symbol": normalize_symbol(symbol)} if symbol else {}
-        return {"ok": True, "result": await self.rest.close_all_position(**kw)}
+        try:
+            exchange: Any = await self.rest.close_all_position(**kw)
+        except Exception as e:  # noqa: BLE001 - report it, but keep closing the positions
+            exchange = e.to_dict() if hasattr(e, "to_dict") else {"error": f"{type(e).__name__}: {e}"}
+        closed = []
+        for p in await self.positions(symbol):
+            try:
+                closed.append({"positionId": p["positionId"], "symbol": p["symbol"],
+                               "result": await self.rest.flash_close_position(positionId=p["positionId"])})
+            except Exception as e:  # noqa: BLE001 - one failure must not strand the others
+                closed.append({"positionId": p.get("positionId"), "symbol": p.get("symbol"), "error": str(e)})
+        remaining = await self.positions(symbol)
+        return {"ok": not remaining, "exchange": exchange, "closed": closed,
+                "remaining": [{"positionId": p.get("positionId"), "symbol": p.get("symbol"), "qty": p.get("qty")} for p in remaining]}
 
     async def reverse_position(self, symbol: str, side: str | None = None) -> dict:
         pos = await self.find_position(symbol, side)
