@@ -158,6 +158,7 @@ class Monitor:
                 if res.get("ok"):
                     done.add("be")
                     if not res.get("unchanged"):
+                        log.info("guard: %s stop -> breakeven (ROI %.1f%%)", sym, roi)
                         await self._broadcast(f"🛡 {sym}: ROI {roi:.1f}% → stop moved to breakeven.")
             if roi >= trail_roi and "trail" not in done:
                 if pid not in trailing_ids:
@@ -166,6 +167,7 @@ class Monitor:
                     lev = position_leverage(p)
                     cb = cb_roi / lev
                     self.db.set_trailing(pid, chat, sym, pos_direction(p), cb, None)
+                    log.info("guard: %s trailing on (ROI %.1f%%, callback %.3f%% price at %gx)", sym, roi, cb, lev)
                     await self._broadcast(f"📈 {sym}: ROI {roi:.1f}% → trailing stop on ({cb_roi:g}% ROI callback = {cb:.3f}% price at {lev:g}x).")
                 done.add("trail")
 

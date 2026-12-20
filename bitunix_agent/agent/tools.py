@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import logging
 import math
 import operator
 import time
@@ -25,6 +26,14 @@ from ..engine.trading import pos_direction
 from ..exchange.ws_spec import WS_CHANNELS
 
 JSON_T = {"string": "string", "int": "integer", "bool": "boolean", "list": "array"}
+log = logging.getLogger("bitunix.tools")
+
+
+def _log_args(args: dict, n: int = 220) -> str:
+    """One short line of tool arguments for the log: no secrets, no huge payloads."""
+    safe = {k: v for k, v in (args or {}).items() if not any(s in k.lower() for s in ("key", "token", "secret", "password"))}
+    s = json.dumps(safe, default=str, ensure_ascii=False)
+    return s if len(s) <= n else s[:n] + "..."
 
 
 @dataclass
@@ -513,13 +522,18 @@ class ToolExecutor:
         try:
             res = await tool.fn(ctx, **args)
             if tool.mutating:
-                self.s.db.journal(ctx.chat_id, name, args, res, not (isinstance(res, dict) and res.get("ok") is False))
+                ok = not (isinstance(res, dict) and res.get("ok") is False)
+                self.s.db.journal(ctx.chat_id, name, args, res, ok)
+                log.info("tool %s chat=%s ok=%s args=%s", name, ctx.chat_id, ok, _log_args(args))
             return res
         except (BitunixAPIError, ValidationError, BitunixNetworkError) as e:
             if tool.mutating:
                 self.s.db.journal(ctx.chat_id, name, args, e.to_dict(), False)
+            log.warning("tool %s chat=%s failed: %s", name, ctx.chat_id, e)
             return {**e.to_dict(), "next_step": "Use the hint to correct the call and try again, or choose another tool. Do not give up."}
         except TypeError as e:
+            log.warning("tool %s bad arguments: %s", name, e)
             return {"error": "bad_arguments", "detail": str(e), "schema": tool.parameters}
         except Exception as e:  # never crash the conversation
+            log.exception("tool %s crashed", name)
             return {"error": type(e).__name__, "detail": str(e), "next_step": "Try a different approach or tool."}
