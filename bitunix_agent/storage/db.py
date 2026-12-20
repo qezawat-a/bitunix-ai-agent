@@ -100,6 +100,12 @@ class DB:
     def delete_task(self, tid: str):
         self._x("UPDATE tasks SET active=0 WHERE id=?", (tid,))
 
+    def delete_all_tasks(self) -> int:
+        """Stop every active task in every context (including nested task-owned ones). Returns how many."""
+        n = len(self.tasks())
+        self._x("UPDATE tasks SET active=0")
+        return n
+
     # ---------------------------------------------------------------- confirmations
     def add_confirmation(self, chat_id, tool, args, summary) -> str:
         cid = uuid.uuid4().hex[:6]
@@ -121,7 +127,7 @@ class DB:
     # ---------------------------------------------------------------- trailing stops
     def set_trailing(self, position_id, chat_id, symbol, side, callback_pct, activation_price=None):
         self._x("INSERT OR REPLACE INTO trailing VALUES (?,?,?,?,?,?,?,?,?)",
-                (position_id, chat_id, symbol, side, float(callback_pct), activation_price, None, 1, time.time()))
+                (position_id, chat_id, symbol, side, float(min(max(float(callback_pct), 0.01), 5.0)), activation_price, None, 1, time.time()))
 
     def trailing(self) -> list[dict]:
         return [dict(r) for r in self._x("SELECT * FROM trailing WHERE active=1")]

@@ -224,6 +224,7 @@ def build_tools() -> dict[str, Tool]:
         pos = await ctx.services.engine.find_position(symbol, side)
         if not pos:
             return {"ok": False, "problems": ["no open position"]}
+        callback_pct = min(max(float(callback_pct), 0.01), 5.0)  # sane range: a stray "25" must not become a 25% callback
         ctx.services.db.set_trailing(pos["positionId"], ctx.chat_id, normalize_symbol(symbol), pos_direction(pos), callback_pct, activation_price)
         return {"ok": True, "trailing": {"positionId": pos["positionId"], "callback_pct": callback_pct, "activation_price": activation_price}}
 
@@ -361,6 +362,8 @@ def build_tools() -> dict[str, Tool]:
          "Set report_every_run=true only if the user wants a message on every run.",
          _obj({"every_minutes": N, "instruction": S, "start_in_minutes": N, "report_every_run": B}, ["every_minutes", "instruction"]))
     async def _sched(ctx, every_minutes, instruction, start_in_minutes=None, report_every_run=False):
+        if ctx.chat_id.startswith("task:"):
+            return {"ok": False, "error": "a scheduled task cannot create another scheduled task (nested tasks caused duplicate trading). Manage schedules from the owner's chat instead."}
         every = max(15, int(float(every_minutes) * 60))
         first = time.time() + float(start_in_minutes) * 60 if start_in_minutes is not None else None
         prompt = ("!ALWAYS " if report_every_run else "") + instruction
@@ -371,9 +374,9 @@ def build_tools() -> dict[str, Tool]:
          _obj({"task_id": S, "every_minutes": N, "report_every_run": B}, ["task_id"]))
     async def _upd_task(ctx, task_id, every_minutes=None, report_every_run=None):
         db = ctx.services.db
-        t = next((x for x in db.tasks(ctx.chat_id) if x["id"] == task_id), None)
+        t = next((x for x in db.tasks() if x["id"] == task_id), None)
         if not t:
-            return {"ok": False, "error": f"no task {task_id}", "tasks": db.tasks(ctx.chat_id)}
+            return {"ok": False, "error": f"no task {task_id}", "tasks": db.tasks()}
         every = max(15, int(float(every_minutes) * 60)) if every_minutes is not None else t["every_sec"]
         prompt = t["prompt"]
         if report_every_run is not None:
@@ -381,14 +384,20 @@ def build_tools() -> dict[str, Tool]:
         db._x("UPDATE tasks SET every_sec=?, prompt=? WHERE id=?", (every, prompt, task_id))
         return {"ok": True, "task_id": task_id, "every_seconds": every, "quiet": not prompt.startswith("!ALWAYS ")}
 
-    @add("list_tasks", "Scheduled tasks for this chat.", _obj({}))
+    @add("list_tasks", "ALL active scheduled tasks in every context (including nested task-owned ones), so nothing trades unseen.", _obj({}))
     async def _tasks(ctx):
-        return ctx.services.db.tasks(ctx.chat_id)
+        return ctx.services.db.tasks()
 
     @add("delete_task", "Stop a scheduled task.", _obj({"task_id": S}, ["task_id"]))
     async def _dtask(ctx, task_id):
         ctx.services.db.delete_task(task_id)
         return {"ok": True}
+
+    @add("delete_all_tasks", "Stop ALL scheduled tasks in every context, including nested task-owned ones. "
+         "Use this when the user says delete/stop/pause all tasks.", _obj({}))
+    async def _dtask_all(ctx):
+        n = ctx.services.db.delete_all_tasks()
+        return {"ok": True, "deleted": n, "remaining": len(ctx.services.db.tasks())}
 
     # ---------------- risk & modes
     @add("risk_status", "Current guard rails, kill switch and dry-run state.", _obj({}))
