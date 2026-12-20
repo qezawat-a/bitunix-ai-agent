@@ -72,6 +72,19 @@ def test_aggregate_blocks_disagreement():
     assert out["pass"] is False
 
 
+def test_extension_atr_is_reported():
+    s = score_timeframe(summary(atr14=2.5))
+    assert s["extension_atr"] == 2.0  # (100 - 95) / 2.5
+
+
+def test_aggregate_blocks_chasing_a_vertical_move():
+    extended = {**tf(100), "extension_atr": 3.5}
+    out = aggregate({"1m": extended, "5m": tf(100), "15m": tf(100)},
+                    min_conf=80, tf_min_conf=60, tf_agree=3, min_strategies=3, max_extension_atr=2.0)
+    assert out["pass"] is False
+    assert any("overextended" in r for r in out["reasons"])
+
+
 # ---------------------------------------------------------------- executor enforcement
 class FakeDB:
     def __init__(self):
@@ -132,9 +145,21 @@ def test_task_entry_passes_on_strong_signal(monkeypatch):
     monkeypatch.setenv("STRATEGY_GATE", "true")
     monkeypatch.setenv("STRATEGY_GATE_MIN_CONF", "60")
     monkeypatch.setenv("STRATEGY_GATE_TF_MIN_CONF", "60")
+    monkeypatch.setenv("STRATEGY_GATE_MAX_ATR", "100")  # the synthetic trend is very extended
     res, opened = asyncio.run(run_tool("task:abc"))
     assert opened, res
     assert res.get("opened") is True
+
+
+def test_task_entry_blocked_when_price_is_extended(monkeypatch):
+    monkeypatch.setenv("STRATEGY_GATE", "true")
+    monkeypatch.setenv("STRATEGY_GATE_MIN_CONF", "60")
+    monkeypatch.setenv("STRATEGY_GATE_TF_MIN_CONF", "60")
+    monkeypatch.setenv("STRATEGY_GATE_MAX_ATR", "1")  # chasing: the synthetic trend is far from EMA20
+    res, opened = asyncio.run(run_tool("task:abc"))
+    assert not opened
+    assert res["error"] == "signal_gate_blocked"
+    assert any("overextended" in r for r in res["verdict"]["reasons"])
 
 
 def test_task_entry_blocked_when_signal_weak(monkeypatch):

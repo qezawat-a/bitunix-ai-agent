@@ -16,7 +16,9 @@ Confidence = 20 x (votes agreeing with the timeframe's direction), so
 
 A signal passes when every timeframe is at or above the per-TF minimum, the
 timeframes agree on one direction (TF agreement), the average confidence meets
-the overall minimum, and each timeframe has enough agreeing strategies.
+the overall minimum, each timeframe has enough agreeing strategies, and price
+is not overextended from EMA20 (no chasing a vertical move: the anti-chase
+rule blocks entries more than STRATEGY_GATE_MAX_ATR away from EMA20).
 
 Settings (env or chat `set`):
   STRATEGY_GATE=true            enforce it for entries from scheduled tasks
@@ -25,6 +27,7 @@ Settings (env or chat `set`):
   STRATEGY_GATE_TF_MIN_CONF=60  every timeframe
   STRATEGY_GATE_TF_AGREE=3      timeframes that must agree (of all listed)
   STRATEGY_GATE_MIN_STRATEGIES=3
+  STRATEGY_GATE_MAX_ATR=2       max distance from EMA20 in ATR units
 """
 from __future__ import annotations
 
@@ -85,12 +88,14 @@ def score_timeframe(s: dict) -> dict:
     total = sum(votes.values())
     direction = "LONG" if total > 0 else "SHORT" if total < 0 else None
     agree = sum(1 for v in votes.values() if direction and v == (1 if direction == "LONG" else -1))
+    atr, e20 = _f(s.get("atr14")), _f(s.get("ema20"))
+    ext = round((last - e20) / atr, 2) if atr and e20 and atr > 0 else None
     return {"direction": direction, "confidence": 20.0 * agree, "agree": agree, "strategies": votes,
-            "rsi14": s.get("rsi14"), "adx14": s.get("adx14"), "trend": trend}
+            "extension_atr": ext, "rsi14": s.get("rsi14"), "adx14": s.get("adx14"), "trend": trend}
 
 
 def aggregate(per_tf: dict[str, dict], *, min_conf: float = 80.0, tf_min_conf: float = 60.0,
-              tf_agree: int = 3, min_strategies: int = 3) -> dict:
+              tf_agree: int = 3, min_strategies: int = 3, max_extension_atr: float = 2.0) -> dict:
     """Combine timeframe scores into one verdict with the reasons it failed."""
     tfs = list(per_tf)
     confs = [float(per_tf[t].get("confidence") or 0) for t in tfs]
@@ -112,11 +117,21 @@ def aggregate(per_tf: dict[str, dict], *, min_conf: float = 80.0, tf_min_conf: f
     few = [t for t in tfs if (per_tf[t].get("agree") or 0) < min_strategies]
     if few:
         reasons.append(f"fewer than {min_strategies} agreeing strategies: " + ", ".join(f"{t}={per_tf[t].get('agree', 0)}" for t in few))
+    if direction:
+        chased = []
+        for t in tfs:
+            ext = per_tf[t].get("extension_atr")
+            if ext is None:
+                continue
+            if (direction == "LONG" and ext >= max_extension_atr) or (direction == "SHORT" and ext <= -max_extension_atr):
+                chased.append(f"{t}={ext:+.2f}")
+        if chased:
+            reasons.append(f"overextended, chasing the move ({', '.join(chased)} ATR from EMA20; max {max_extension_atr:g})")
     passed = not reasons and direction is not None
     return {"ok": True, "pass": passed, "direction": direction if passed else None,
             "avg_confidence": round(avg, 1), "agreement": f"{best}/{len(tfs)}",
             "rules": {"timeframes": tfs, "min_confidence": min_conf, "tf_min_confidence": tf_min_conf,
-                      "tf_agree": tf_agree, "min_strategies": min_strategies},
+                      "tf_agree": tf_agree, "min_strategies": min_strategies, "max_extension_atr": max_extension_atr},
             "reasons": reasons, "timeframes": per_tf}
 
 
@@ -126,7 +141,8 @@ async def evaluate(engine, symbol: str, timeframes: list[str] | None = None, **o
     params = {"min_conf": _env_float("STRATEGY_GATE_MIN_CONF", 80.0),
               "tf_min_conf": _env_float("STRATEGY_GATE_TF_MIN_CONF", 60.0),
               "tf_agree": _env_int("STRATEGY_GATE_TF_AGREE", len(tfs)),
-              "min_strategies": _env_int("STRATEGY_GATE_MIN_STRATEGIES", 3)}
+              "min_strategies": _env_int("STRATEGY_GATE_MIN_STRATEGIES", 3),
+              "max_extension_atr": _env_float("STRATEGY_GATE_MAX_ATR", 2.0)}
     params.update({k: v for k, v in overrides.items() if v is not None})
     per_tf: dict[str, dict] = {}
     for tf in tfs:
