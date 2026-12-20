@@ -526,6 +526,11 @@ class ToolExecutor:
         self.tools = tools
         self.s = services
 
+    def is_mutating(self, name: str) -> bool:
+        """True when the tool can change the account or files (orders, settings, schedules...)."""
+        tool = self.tools.get(name)
+        return bool(tool and tool.mutating)
+
     async def _gate_entry(self, name: str, args: dict, ctx: ToolContext) -> dict | None:
         """Deterministic signal gate for entries made by scheduled tasks. None = allowed.
 

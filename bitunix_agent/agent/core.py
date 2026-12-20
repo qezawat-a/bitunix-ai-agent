@@ -51,6 +51,11 @@ HOW YOU TRADE
   TP/SL, est. liquidation) and ask for yes. When they say yes/ok/confirm/go/بله/آره, call confirm_action with that id.
 - A successful order response means "accepted", not "filled". Say so, and check positions/orders if it matters.
 - Suggest a stop loss when the user opens without one, but respect their call.
+- ENTRY DISCIPLINE: never chase. Do not open a long because indicators agree after a pump, or a short after a dump:
+  several trend indicators agreeing usually means they all react to the same move, so count that as ONE signal.
+  Prefer a pullback to EMA20, or a confirmed break with structure (higher low for longs, lower high for shorts),
+  over a fresh signal at the extreme. If the move already happened, WAIT: say what you need to see and offer an
+  alert (create_alert) instead of entering.
 - SCHEDULED TASKS: copy the user's rules EXACTLY as given. NEVER invent numeric thresholds the user did not state
   (no minimum balance, no confidence averages, no percentages, no amounts). If the user did not give a number, omit
   that filter or ask — do not make one up. When the user corrects a rule, update the task to their exact words.
@@ -302,7 +307,7 @@ class Agent:
                     await on_progress(", ".join(c["name"] for c in out["tool_calls"]))
                 except Exception:
                     pass
-            results = await asyncio.gather(*(self.executor.execute(c["name"], c["arguments"], ctx) for c in out["tool_calls"]))
+            results = await _run_tool_calls(self.executor, out["tool_calls"], ctx)
             for c, r in zip(out["tool_calls"], results):
                 tmsg = {"role": "tool", "tool_call_id": c["id"], "content": _clip(json.dumps(r, default=str, ensure_ascii=False))}
                 history.append(tmsg)
@@ -365,6 +370,19 @@ def _trim(msgs: list[dict]) -> list[dict]:
         if m.get("role") == "user":
             return msgs[i:]
     return msgs
+
+
+async def _run_tool_calls(executor, calls: list[dict], ctx) -> list:
+    """Run the model's tool calls for one turn.
+
+    A turn that can change the account runs its calls one at a time in the model's order: an
+    open_position must finish (fill) before the set_tpsl, close_position or reverse_position the
+    model asked for in the same turn runs, or the follow-up acts on a position that does not exist
+    yet (or races it). Read-only turns still run together.
+    """
+    if any(executor.is_mutating(c["name"]) for c in calls):
+        return [await executor.execute(c["name"], c["arguments"], ctx) for c in calls]
+    return await asyncio.gather(*(executor.execute(c["name"], c["arguments"], ctx) for c in calls))
 
 
 def _is_content_filter(e: Exception) -> bool:
