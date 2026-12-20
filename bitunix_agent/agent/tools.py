@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import operator
+import os
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -281,6 +282,14 @@ def build_tools() -> dict[str, Tool]:
     async def _mtf(ctx, symbol, intervals=None):
         return await ctx.services.engine.multi_timeframe(symbol, intervals)
 
+    @add("signal_gate", "Deterministic multi-timeframe signal check (EMA trend, MACD, ADX, StochRSI, Bollinger): "
+         "pass/fail, direction, average confidence, per-timeframe scores and the exact reasons it failed. "
+         "Entries made by scheduled tasks are automatically blocked when it does not pass.",
+         _obj({"symbol": S, "timeframes": {"type": "array", "items": S, "description": "default STRATEGY_GATE_TIMEFRAMES, e.g. [\"1m\",\"5m\",\"15m\"]"}}, ["symbol"]))
+    async def _gate(ctx, symbol, timeframes=None):
+        from ..engine.signal import evaluate
+        return await evaluate(ctx.services.engine, normalize_symbol(symbol), timeframes)
+
     @add("scan_market", "Rank all futures by 24h change, loss, volume or volatility.",
          _obj({"sort_by": {"type": "string", "enum": ["change", "loss", "volume", "volatility", "abs_change"]}, "top": I, "min_quote_vol": N}))
     async def _scan(ctx, sort_by="change", top=15, min_quote_vol=1_000_000):
@@ -500,10 +509,49 @@ def build_tools() -> dict[str, Tool]:
 
 
 # ---------------------------------------------------------------------- executor
+ENTRY_TOOLS = {"open_position", "ladder_orders", "api_place_order", "api_batch_order"}
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    v = os.getenv(name)
+    return default if v is None or not v.strip() else v.strip().lower() in ("1", "true", "yes", "on")
+
+
 class ToolExecutor:
     def __init__(self, tools: dict[str, Tool], services):
         self.tools = tools
         self.s = services
+
+    async def _gate_entry(self, name: str, args: dict, ctx: ToolContext) -> dict | None:
+        """Deterministic signal gate for entries made by scheduled tasks. None = allowed.
+
+        Manual trades from the owner's chat are never gated; automated ones are, so the
+        LLM's opinion can no longer open a position the configured rules reject.
+        """
+        if not ctx.chat_id.startswith("task:") or name not in ENTRY_TOOLS or not _env_bool("STRATEGY_GATE", True):
+            return None
+        if name.startswith("api_") and str(args.get("tradeSide") or "OPEN").upper() == "CLOSE":
+            return None
+        symbol = args.get("symbol")
+        if not symbol:
+            return None
+        from ..engine.signal import evaluate
+        try:
+            verdict = await evaluate(ctx.services.engine, normalize_symbol(symbol))
+        except Exception as e:  # fail closed
+            verdict = {"pass": False, "reasons": [f"signal gate failed: {e}"], "timeframes": {}}
+        want = str(args.get("side") or "").strip().upper()
+        want = {"BUY": "LONG", "SELL": "SHORT"}.get(want, want)
+        if verdict.get("pass") and want in ("LONG", "SHORT") and verdict.get("direction") not in (None, want):
+            verdict = {**verdict, "pass": False, "direction": verdict.get("direction"),
+                       "reasons": [f"signal direction is {verdict.get('direction')}, the order asks for {want}"]}
+        if verdict.get("pass"):
+            log.info("signal gate pass %s %s %s avg=%.1f", name, symbol, verdict.get("direction"), verdict.get("avg_confidence") or 0)
+            return None
+        log.info("signal gate BLOCKED %s %s: %s", name, symbol, "; ".join(verdict.get("reasons") or []))
+        return {"ok": False, "error": "signal_gate_blocked", "symbol": normalize_symbol(symbol), "verdict": verdict,
+                "hint": "The deterministic signal gate did not pass. Do NOT retry with another order tool; "
+                        "report the verdict briefly and wait for the next tick."}
 
     def needs_confirmation(self, tool: Tool, args: dict) -> bool:
         if not tool.mutating or self.s.rest.dry_run:
@@ -522,6 +570,11 @@ class ToolExecutor:
         if not tool:
             return {"error": "unknown_tool", "hint": f"Available tools include: {', '.join(list(self.tools)[:80])}"}
         args = {k: v for k, v in (args or {}).items() if v is not None and k != "_raw"}
+        gate = await self._gate_entry(name, args, ctx)
+        if gate is not None:
+            if tool.mutating:
+                self.s.db.journal(ctx.chat_id, name, args, gate, False)
+            return gate
         if not confirmed and self.needs_confirmation(tool, args):
             summary = f"{name} {json.dumps(args, default=str)}"
             cid = self.s.db.add_confirmation(ctx.chat_id, name, args, summary)
