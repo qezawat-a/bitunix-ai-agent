@@ -20,6 +20,13 @@ the overall minimum, each timeframe has enough agreeing strategies, and price
 is not overextended from EMA20 (no chasing a vertical move: the anti-chase
 rule blocks entries more than STRATEGY_GATE_MAX_ATR away from EMA20).
 
+A second entry path covers the pullback the strict rules can never take: when
+the strict checks fail, the highest timeframe's direction (at or above the
+per-TF minimum) can still enter if the entry (lowest) timeframe turns the same
+way while it is within half the chase band of EMA20, and the middle timeframes
+are neither strongly against nor overextended. That verdict says
+entry=pullback_continuation and keeps the strict failures in strict_reasons.
+
 Settings (env or chat `set`):
   STRATEGY_GATE=true            enforce it for entries from scheduled tasks
   STRATEGY_GATE_TIMEFRAMES=1m,5m,15m
@@ -94,6 +101,52 @@ def score_timeframe(s: dict) -> dict:
             "extension_atr": ext, "rsi14": s.get("rsi14"), "adx14": s.get("adx14"), "trend": trend}
 
 
+def _tf_minutes(tf: str) -> float:
+    """Timeframe label ('1m', '5m', '15m', '1h', '4h', '1d') in minutes; 0 when unknown."""
+    s = str(tf).strip().lower()
+    num = "".join(ch for ch in s if ch.isdigit() or ch == ".")
+    unit = "".join(ch for ch in s if ch.isalpha())
+    try:
+        n = float(num) if num else 1.0
+    except ValueError:
+        return 0.0
+    return n * {"m": 1.0, "h": 60.0, "d": 1440.0, "w": 10080.0}.get(unit[:1], 0.0)
+
+
+def _pullback_continuation(per_tf: dict[str, dict], *, tf_min_conf: float, min_strategies: int,
+                           max_extension_atr: float) -> str | None:
+    """Trend continuation on a pullback - the setup strict all-timeframe agreement can never take,
+    because during a pullback the middle timeframe is against the trend, which is exactly when a
+    trend entry is cheap. The highest timeframe sets the bias, the entry (lowest) timeframe must
+    turn with it and not be extended, and the middle timeframes must not be strongly against.
+    Returns LONG/SHORT or None. Needs real extension data, so hand-made summaries fall back to
+    the strict rules only."""
+    tfs = sorted(per_tf, key=_tf_minutes)
+    if len(tfs) < 2:
+        return None
+    entry_tf, bias_tf = tfs[0], tfs[-1]
+    bias, entry = per_tf[bias_tf], per_tf[entry_tf]
+    d = bias.get("direction")
+    if d not in ("LONG", "SHORT") or (bias.get("confidence") or 0) < tf_min_conf or (bias.get("agree") or 0) < min_strategies:
+        return None
+    if entry.get("direction") != d or (entry.get("confidence") or 0) < tf_min_conf or entry.get("extension_atr") is None:
+        return None
+    sign = 1 if d == "LONG" else -1
+    votes = entry.get("strategies") or {}
+    if votes and votes.get("stoch_rsi") != sign:  # the entry TF must be turning with the bias, not exhausted
+        return None
+    if sign * entry["extension_atr"] > max_extension_atr / 2:  # entry inside half the chase band
+        return None
+    for tf in tfs[1:-1]:
+        s = per_tf[tf]
+        if s.get("direction") and s["direction"] != d and (s.get("confidence") or 0) >= tf_min_conf:
+            return None
+        ext = s.get("extension_atr")
+        if ext is not None and sign * ext > max_extension_atr:
+            return None
+    return d
+
+
 def aggregate(per_tf: dict[str, dict], *, min_conf: float = 80.0, tf_min_conf: float = 60.0,
               tf_agree: int = 3, min_strategies: int = 3, max_extension_atr: float = 2.0) -> dict:
     """Combine timeframe scores into one verdict with the reasons it failed."""
@@ -128,11 +181,16 @@ def aggregate(per_tf: dict[str, dict], *, min_conf: float = 80.0, tf_min_conf: f
         if chased:
             reasons.append(f"overextended, chasing the move ({', '.join(chased)} ATR from EMA20; max {max_extension_atr:g})")
     passed = not reasons and direction is not None
+    pull = None if passed else _pullback_continuation(per_tf, tf_min_conf=tf_min_conf,
+                                                     min_strategies=min_strategies, max_extension_atr=max_extension_atr)
+    if pull:
+        direction, passed = pull, True
     return {"ok": True, "pass": passed, "direction": direction if passed else None,
             "avg_confidence": round(avg, 1), "agreement": f"{best}/{len(tfs)}",
+            "entry": "pullback_continuation" if pull else "strict",
             "rules": {"timeframes": tfs, "min_confidence": min_conf, "tf_min_confidence": tf_min_conf,
                       "tf_agree": tf_agree, "min_strategies": min_strategies, "max_extension_atr": max_extension_atr},
-            "reasons": reasons, "timeframes": per_tf}
+            "reasons": [] if pull else reasons, "strict_reasons": reasons if pull else [], "timeframes": per_tf}
 
 
 async def evaluate(engine, symbol: str, timeframes: list[str] | None = None, **overrides) -> dict:
