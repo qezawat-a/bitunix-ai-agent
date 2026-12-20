@@ -371,8 +371,6 @@ def build_tools() -> dict[str, Tool]:
          "Set report_every_run=true only if the user wants a message on every run.",
          _obj({"every_minutes": N, "instruction": S, "start_in_minutes": N, "report_every_run": B}, ["every_minutes", "instruction"]))
     async def _sched(ctx, every_minutes, instruction, start_in_minutes=None, report_every_run=False):
-        if ctx.chat_id.startswith("task:"):
-            return {"ok": False, "error": "a scheduled task cannot create another scheduled task (nested tasks caused duplicate trading). Manage schedules from the owner's chat instead."}
         every = max(15, int(float(every_minutes) * 60))
         first = time.time() + float(start_in_minutes) * 60 if start_in_minutes is not None else None
         prompt = ("!ALWAYS " if report_every_run else "") + instruction
@@ -517,6 +515,12 @@ def _env_bool(name: str, default: bool) -> bool:
     return default if v is None or not v.strip() else v.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _direction(side) -> str:
+    """Order side (BUY/SELL or LONG/SHORT) as LONG/SHORT; anything else is returned as-is."""
+    s = str(side or "").strip().upper()
+    return {"BUY": "LONG", "SELL": "SHORT"}.get(s, s)
+
+
 class ToolExecutor:
     def __init__(self, tools: dict[str, Tool], services):
         self.tools = tools
@@ -530,8 +534,21 @@ class ToolExecutor:
         """
         if not ctx.chat_id.startswith("task:") or name not in ENTRY_TOOLS or not _env_bool("STRATEGY_GATE", True):
             return None
-        if name.startswith("api_") and str(args.get("tradeSide") or "OPEN").upper() == "CLOSE":
+        wants: set[str] = set()
+        if name == "api_batch_order":
+            # batch_order puts side/tradeSide on each orderList item, not at the top level
+            orders = args.get("orderList")
+            items = [o for o in orders if isinstance(o, dict)] if isinstance(orders, list) else []
+            opens = [o for o in items if str(o.get("tradeSide") or "OPEN").strip().upper() != "CLOSE"]
+            if items and not opens:
+                return None  # every item closes a position: never gated
+            wants = {_direction(o.get("side")) for o in opens} & {"LONG", "SHORT"}
+        elif name.startswith("api_") and str(args.get("tradeSide") or "OPEN").upper() == "CLOSE":
             return None
+        else:
+            d = _direction(args.get("side"))
+            if d in ("LONG", "SHORT"):
+                wants.add(d)
         symbol = args.get("symbol")
         if not symbol:
             return None
@@ -540,11 +557,10 @@ class ToolExecutor:
             verdict = await evaluate(ctx.services.engine, normalize_symbol(symbol))
         except Exception as e:  # fail closed
             verdict = {"pass": False, "reasons": [f"signal gate failed: {e}"], "timeframes": {}}
-        want = str(args.get("side") or "").strip().upper()
-        want = {"BUY": "LONG", "SELL": "SHORT"}.get(want, want)
-        if verdict.get("pass") and want in ("LONG", "SHORT") and verdict.get("direction") not in (None, want):
+        if verdict.get("pass") and any(w != verdict.get("direction") for w in wants):
+            wanted = "/".join(sorted(wants))
             verdict = {**verdict, "pass": False, "direction": verdict.get("direction"),
-                       "reasons": [f"signal direction is {verdict.get('direction')}, the order asks for {want}"]}
+                       "reasons": [f"signal direction is {verdict.get('direction')}, the order asks for {wanted}"]}
         if verdict.get("pass"):
             log.info("signal gate pass %s %s %s avg=%.1f", name, symbol, verdict.get("direction"), verdict.get("avg_confidence") or 0)
             return None

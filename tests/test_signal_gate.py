@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from bitunix_agent.agent.tools import Tool, ToolContext, ToolExecutor
+from bitunix_agent.agent.tools import Tool, ToolContext, ToolExecutor, build_tools
 from bitunix_agent.engine.signal import aggregate, score_timeframe
 
 
@@ -127,18 +127,22 @@ class FakeServices:
         self.settings = FakeSettings()
 
 
-async def run_tool(chat_id):
+async def run_named(chat_id, name, args):
     opened = {}
 
-    async def fake_open(ctx, **a):
+    async def fake(ctx, **a):
         opened.update(a)
         return {"ok": True, "opened": True}
 
-    tools = {"open_position": Tool("open_position", "test", {"type": "object"}, fake_open, mutating=True)}
+    tools = {name: Tool(name, "test", {"type": "object"}, fake, mutating=True)}
     ex = ToolExecutor(tools, FakeServices())
     ctx = ToolContext(chat_id=chat_id, services=ex.s)
-    res = await ex.execute("open_position", {"symbol": "BTCUSDT", "side": "LONG", "qty": 1}, ctx)
+    res = await ex.execute(name, args, ctx)
     return res, opened
+
+
+async def run_tool(chat_id):
+    return await run_named(chat_id, "open_position", {"symbol": "BTCUSDT", "side": "LONG", "qty": 1})
 
 
 def test_task_entry_passes_on_strong_signal(monkeypatch):
@@ -176,3 +180,113 @@ def test_manual_chat_entry_is_not_gated(monkeypatch):
     res, opened = asyncio.run(run_tool("tg:1"))
     assert opened
     assert res.get("opened") is True
+
+
+def _pass_long(monkeypatch):
+    monkeypatch.setenv("STRATEGY_GATE", "true")
+    monkeypatch.setenv("STRATEGY_GATE_MIN_CONF", "60")
+    monkeypatch.setenv("STRATEGY_GATE_TF_MIN_CONF", "60")
+    monkeypatch.setenv("STRATEGY_GATE_MAX_ATR", "100")  # the synthetic trend is very extended
+
+
+BATCH_CLOSE = {"symbol": "BTCUSDT", "orderList": [{"side": "SELL", "tradeSide": "CLOSE", "qty": "1", "orderType": "MARKET", "positionId": "p"}]}
+BATCH_OPEN_BUY = {"symbol": "BTCUSDT", "orderList": [{"side": "BUY", "tradeSide": "OPEN", "qty": "1", "orderType": "MARKET"}]}
+BATCH_OPEN_SELL = {"symbol": "BTCUSDT", "orderList": [{"side": "SELL", "tradeSide": "OPEN", "qty": "1", "orderType": "MARKET"}]}
+
+
+def test_batch_all_closes_is_never_gated(monkeypatch):
+    monkeypatch.setenv("STRATEGY_GATE", "true")
+    monkeypatch.setenv("STRATEGY_GATE_MIN_CONF", "101")  # the gate would fail if it ran
+    res, opened = asyncio.run(run_named("task:abc", "api_batch_order", BATCH_CLOSE))
+    assert opened, res
+    assert res.get("opened") is True
+
+
+def test_batch_entry_matching_direction_passes(monkeypatch):
+    _pass_long(monkeypatch)
+    res, opened = asyncio.run(run_named("task:abc", "api_batch_order", BATCH_OPEN_BUY))
+    assert opened, res
+    assert res.get("opened") is True
+
+
+def test_batch_entry_wrong_direction_is_blocked(monkeypatch):
+    _pass_long(monkeypatch)
+    res, opened = asyncio.run(run_named("task:abc", "api_batch_order", BATCH_OPEN_SELL))
+    assert not opened
+    assert res["error"] == "signal_gate_blocked"
+    assert any("signal direction is LONG" in r for r in res["verdict"]["reasons"])
+
+
+def test_batch_close_does_not_exempt_an_entry(monkeypatch):
+    _pass_long(monkeypatch)
+    mixed = {"symbol": "BTCUSDT", "orderList": BATCH_CLOSE["orderList"] + BATCH_OPEN_SELL["orderList"]}
+    res, opened = asyncio.run(run_named("task:abc", "api_batch_order", mixed))
+    assert not opened
+    assert res["error"] == "signal_gate_blocked"
+
+
+def test_manual_chat_batch_is_not_gated(monkeypatch):
+    monkeypatch.setenv("STRATEGY_GATE", "true")
+    monkeypatch.setenv("STRATEGY_GATE_MIN_CONF", "101")
+    res, opened = asyncio.run(run_named("tg:1", "api_batch_order", BATCH_OPEN_SELL))
+    assert opened
+    assert res.get("opened") is True
+
+
+# ---------------------------------------------------------------- schedule tools
+class ToolDB:
+    def __init__(self):
+        self.rows = [{"id": "t1", "chat_id": "tg:1", "every_sec": 60, "prompt": "watch"}]
+        self.deleted = []
+        self.added = []
+
+    def tasks(self, chat_id=None):
+        if chat_id:
+            return [t for t in self.rows if t["chat_id"] == chat_id]
+        return list(self.rows)
+
+    def add_task(self, chat_id, every_sec, prompt, first_run=None):
+        self.added.append({"chat_id": chat_id, "every_sec": every_sec, "prompt": prompt})
+        return "t2"
+
+    def delete_task(self, tid):
+        self.deleted.append(tid)
+        self.rows = [t for t in self.rows if t["id"] != tid]
+
+    def delete_all_tasks(self):
+        n = len(self.rows)
+        self.rows = []
+        self.deleted.append("all")
+        return n
+
+    def _x(self, sql, args=()):
+        pass
+
+
+def _schedule_executor(chat_id):
+    names = ("schedule_task", "update_task", "delete_task", "delete_all_tasks")
+    tools = {k: t for k, t in build_tools().items() if k in names}
+    svc = FakeServices()
+    svc.db = ToolDB()
+    ex = ToolExecutor(tools, svc)
+    return ex, ToolContext(chat_id=chat_id, services=svc), svc
+
+
+def test_task_context_can_manage_schedules():
+    ex, ctx, svc = _schedule_executor("task:abc")
+    calls = (("schedule_task", {"every_minutes": 5, "instruction": "x"}),
+             ("update_task", {"task_id": "t1", "every_minutes": 5}),
+             ("delete_task", {"task_id": "t1"}),
+             ("delete_all_tasks", {}))
+    for name, args in calls:
+        res = asyncio.run(ex.execute(name, args, ctx))
+        assert res["ok"] is True, (name, res)
+    assert svc.db.deleted == ["t1", "all"]
+    assert svc.db.added and svc.db.added[0]["chat_id"] == "task:abc"
+
+
+def test_owner_chat_can_manage_schedules():
+    ex, ctx, svc = _schedule_executor("tg:1")
+    res = asyncio.run(ex.execute("delete_all_tasks", {}, ctx))
+    assert res["ok"] is True and res["deleted"] == 1 and res["remaining"] == 0
+    assert svc.db.deleted == ["all"]
