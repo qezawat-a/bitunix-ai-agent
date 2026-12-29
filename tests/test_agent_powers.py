@@ -197,3 +197,26 @@ async def test_textual_tool_calls_are_executed_and_replies_clean(agent):
     assert reply == "The answer is 4."
     assert clean_reply("null") == "" and clean_reply("ok <tool_call>{}</tool_call>") == "ok"
     await agent.stop()
+
+
+@pytest.mark.asyncio
+async def test_configure_scanner_margin_pct_not_risk(agent, monkeypatch):
+    monkeypatch.setenv("SCANNER_MARGIN_PCT", "0")
+    r = await call(agent, "configure_scanner", margin_pct=96)
+    assert r["ok"] and r["changed"]["SCANNER_MARGIN_PCT"] == "96", r
+    assert agent.store.get("SCANNER_MARGIN_PCT") == "96"
+    assert agent.store.get("RISK_MAX_RISK_PER_TRADE_PCT") is None
+    r2 = await call(agent, "configure_scanner", margin_pct="96%")
+    assert r2["changed"]["SCANNER_MARGIN_PCT"] == "96", r2
+    await agent.stop()
+
+
+@pytest.mark.asyncio
+async def test_persian_margin_command_sets_scanner_margin_pct(agent):
+    r = await agent._local_command("مارجین رو بذار ۹۶ درصد کن")
+    assert "SCANNER_MARGIN_PCT = 96" in r, r
+    assert agent.store.get("SCANNER_MARGIN_PCT") == "96"
+    assert agent.store.get("RISK_MAX_RISK_PER_TRADE_PCT") is None
+    r2 = await agent._local_command("set margin to 50%")
+    assert "SCANNER_MARGIN_PCT = 50" in r2, r2
+    await agent.stop()

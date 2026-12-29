@@ -120,21 +120,25 @@ def register(tools: dict[str, Tool], agent) -> None:
 
     @add("configure_scanner", "Start/change the built-in SIGNAL SCANNER with AUTO-ENTRY (code, not the LLM). Use this whenever the "
          "user sends a trading task spec (symbols, timeframes, min confidence, TF min confidence, strategies agreement, TF agree, "
-         "leverage, margin mode, margin per trade, scan/report seconds, max positions, breakeven/trailing ROI). Map each line of "
-         "their spec to the matching field and pass only what they gave; enabled=true starts it. It scans every scan_sec, enters "
+         "leverage, margin mode, margin per trade, scan/report seconds, max positions, breakeven/trailing ROI, entry filters, "
+         "loss-streak halt). Map each line of their spec to the matching field and pass only what they gave; enabled=true starts "
+         "it. MARGIN: when the user says margin N% / N percent (including Persian «مارجین رو N درصد کن») use margin_pct=N — "
+         "percent of available balance per entry; use margin_usdt only for a fixed USDT amount. NEVER map a margin-percent "
+         "request to RISK_MAX_RISK_PER_TRADE_PCT (that is a max-loss risk cap, not margin). It scans every scan_sec, enters "
          "at once when the gate passes, sends an entry alert (price, TP, SL, liquidation, margin) and a report every report_sec. "
          "Do NOT write your own scanner code or schedule_task for this.",
          _obj({"enabled": B, "symbols": S, "timeframes": S, "min_confidence": N, "tf_min_confidence": N,
-               "min_strategies": I, "tf_agree": I, "leverage": I, "margin_mode": S, "margin_usdt": N, "scan_sec": N,
-               "report_sec": N, "max_positions": I, "tpsl_trigger": S, "breakeven_roi": N, "trailing_roi": N,
-               "cooldown_sec": N, "confirm_ticks": I, "max_tick_atr": N, "max_ext_atr": N,
+               "min_strategies": I, "tf_agree": I, "leverage": I, "margin_mode": S, "margin_usdt": N, "margin_pct": N,
+               "scan_sec": N, "report_sec": N, "max_positions": I, "tpsl_trigger": S, "breakeven_roi": N,
+               "trailing_roi": N, "cooldown_sec": N, "confirm_ticks": I, "max_tick_atr": N, "max_ext_atr": N,
                "max_loss_streak": I, "loss_halt_sec": N}, []))
     async def _cfg_scanner(ctx, **kw):
         from ..engine import scanner as sc
         keys = {"enabled": "SCANNER", "symbols": "SCANNER_SYMBOLS", "timeframes": "SCANNER_TIMEFRAMES",
                 "min_confidence": "SCANNER_MIN_CONF", "tf_min_confidence": "SCANNER_TF_MIN_CONF",
                 "min_strategies": "SCANNER_MIN_STRATEGIES", "tf_agree": "SCANNER_TF_AGREE", "leverage": "SCANNER_LEVERAGE",
-                "margin_mode": "SCANNER_MARGIN_MODE", "margin_usdt": "SCANNER_MARGIN_USDT", "scan_sec": "SCANNER_SCAN_SEC",
+                "margin_mode": "SCANNER_MARGIN_MODE", "margin_usdt": "SCANNER_MARGIN_USDT",
+                "margin_pct": "SCANNER_MARGIN_PCT", "scan_sec": "SCANNER_SCAN_SEC",
                 "report_sec": "SCANNER_REPORT_SEC", "max_positions": "SCANNER_MAX_POSITIONS",
                 "tpsl_trigger": "SCANNER_TPSL_TRIGGER", "breakeven_roi": "AUTO_GUARD_BE_ROI", "trailing_roi": "AUTO_GUARD_TRAIL_ROI",
                 "cooldown_sec": "SCANNER_COOLDOWN_SEC", "confirm_ticks": "SCANNER_CONFIRM_TICKS",
@@ -149,6 +153,8 @@ def register(tools: dict[str, Tool], agent) -> None:
                 val = val.replace(" ", "")
             if k == "symbols":
                 val = val.upper()
+            if k == "margin_pct":
+                val = val.rstrip("%٪ ").strip()
             agent.store.set(keys[k], val)
             os.environ[keys[k]] = val
             changed[keys[k]] = val

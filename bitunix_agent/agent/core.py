@@ -48,6 +48,9 @@ HOW YOU TRADE
   position mode per the docs (HEDGE: tradeSide OPEN/CLOSE + positionId; ONE_WAY: no tradeSide, close with the opposite side +
   reduceOnly), with rounding, leverage, chunking and TP/SL validation. Use api_* tools for anything else.
 - Every quantity is in the BASE coin (BTC for BTCUSDT). If the user speaks in USDT, use notional_usdt or margin_usdt.
+- Scanner settings go through configure_scanner, never set_setting. A scanner margin percentage request — e.g.
+  "margin 96%", «مارجین رو ۹۶ درصد کن» — is configure_scanner(margin_pct=96) (percent of available balance per entry).
+  Never answer it by changing RISK_MAX_RISK_PER_TRADE_PCT (that is a max-loss cap, not margin).
 - When a tool returns status PENDING_CONFIRMATION: show a short clear ticket (symbol, side, size, est. entry, leverage, margin,
   TP/SL, est. liquidation) and ask for yes. When they say yes/ok/confirm/go/بله/آره, call confirm_action with that id.
 - A successful order response means "accepted", not "filled". Say so, and check positions/orders if it matters.
@@ -400,6 +403,17 @@ class Agent:
             elif name == "LLM_API_KEY" and self.llm:
                 note += f" Brain online: {self.llm.provider} / {self.llm.model}."
             return f"Saved {name} = {mask(name, value) if value else '(removed)'}.{note}"
+        # Deterministic scanner-margin percent phrases (English + Persian) so the LLM cannot misroute
+        # "margin 96%" to RISK_MAX_RISK_PER_TRADE_PCT; e.g. «مارجین رو ۹۶ درصد کن» or "set margin to 96%".
+        digit_map = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫", "01234567890123456789.")
+        nt = t.translate(digit_map)
+        mp = (re.search(r"(?:scanner\s+)?margin\s*(?:to|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent\b)", nt, re.I)
+              or re.search(r"(?:مارجین|مارجن)[^0-9]{0,40}?(\d+(?:\.\d+)?)\s*(?:درصد|٪|%)", nt))
+        if mp:
+            pct = mp.group(1)
+            self.store.set("SCANNER_MARGIN_PCT", pct)
+            return (f"SCANNER_MARGIN_PCT = {pct} (scanner margin per entry = {pct}% of available balance; "
+                    f"fixed SCANNER_MARGIN_USDT is ignored while this is > 0).")
         low = t.lower()
         if low in ("/settings", "settings", "show settings"):
             from ..extensions.store import KNOWN, mask
