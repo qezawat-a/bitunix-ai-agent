@@ -70,7 +70,19 @@ class FakeExchange:
             return self.ok({"positionId": body["positionId"]})
         if p.endswith("/tpsl/get_pending_orders"):
             return self.ok(self.tpsl)
-        if p.endswith("/tpsl/position/place_order") or p.endswith("/tpsl/position/modify_order") or p.endswith("/tpsl/place_order"):
+        if p.endswith("/tpsl/position/place_order"):
+            self.tpsl.append({"id": "t1", "positionId": body.get("positionId"), "symbol": body.get("symbol"),
+                              "tpPrice": body.get("tpPrice"), "tpStopType": body.get("tpStopType"),
+                              "slPrice": body.get("slPrice"), "slStopType": body.get("slStopType")})
+            return self.ok({"orderId": "t1"})
+        if p.endswith("/tpsl/position/modify_order"):
+            for o in self.tpsl:
+                if str(o.get("positionId")) == str(body.get("positionId")):
+                    for k in ("tpPrice", "tpStopType", "slPrice", "slStopType"):
+                        if k in body:
+                            o[k] = body[k]
+            return self.ok({"orderId": "t1"})
+        if p.endswith("/tpsl/place_order"):
             return self.ok({"orderId": "t1"})
         if p.endswith("/trade/get_pending_orders"):
             return self.ok({"orderList": [], "total": 0})

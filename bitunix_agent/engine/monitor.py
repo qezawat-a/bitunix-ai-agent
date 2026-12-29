@@ -112,13 +112,21 @@ class Monitor:
 
     # ---------------------------------------------------------------- trailing stops
     async def _trailing_loop(self):
+        misses = self.__dict__.setdefault("_trail_miss", {})
         while True:
             try:
                 for t in self.db.trailing():
                     pos = await self.engine.find_position(t["symbol"], position_id=t["position_id"])
                     if not pos:
-                        self.db.stop_trailing(t["position_id"])
+                        # One missed lookup must not kill trailing forever (the guard only registers it once):
+                        # forget the row only after repeated misses — a genuinely closed position stays gone.
+                        n = misses.get(t["position_id"], 0) + 1
+                        misses[t["position_id"]] = n
+                        if n >= 6:
+                            self.db.stop_trailing(t["position_id"])
+                            misses.pop(t["position_id"], None)
                         continue
+                    misses.pop(t["position_id"], None)
                     price = await self._trail_price(t["symbol"])
                     long = str(t["side"]).upper() in ("LONG", "BUY")
                     if t["activation_price"] and ((long and price < D(t["activation_price"])) or (not long and price > D(t["activation_price"]))):
@@ -138,10 +146,16 @@ class Monitor:
                             continue
                         if cur is not None and ((long and sl <= cur) or (not long and sl >= cur)):
                             continue
-                        res = await self.engine.set_tpsl(symbol=t["symbol"], position_id=t["position_id"], stop_loss=sl,
-                                                           sl_stop_type=_sl_stop_type())
+                        try:
+                            res = await self.engine.set_tpsl(symbol=t["symbol"], position_id=t["position_id"], stop_loss=sl,
+                                                             sl_stop_type=_sl_stop_type())
+                        except Exception as e:
+                            log.warning("trailing SL not set %s: %s: %s", t["position_id"], type(e).__name__, e)
+                            continue
                         if res.get("ok"):
                             log.info("trailing SL %s -> %s", t["position_id"], sl)
+                        else:
+                            log.warning("trailing SL not set %s: %s", t["position_id"], res.get("problems") or res)
             except Exception:
                 log.exception("trailing loop")
             await asyncio.sleep(max(0.2, _env_float("TRAIL_POLL_SEC", 1.0)))
@@ -191,12 +205,19 @@ class Monitor:
                 continue
             done = self._guard_done.setdefault(pid, set())
             if roi >= be_roi and "be" not in done:
-                res = await self.engine.move_stop_to_breakeven(sym, position_id=pid, offset_pct=be_off_roi / position_leverage(p),
-                                                             sl_stop_type=_sl_stop_type())
+                try:
+                    res = await self.engine.move_stop_to_breakeven(sym, position_id=pid, offset_pct=be_off_roi / position_leverage(p),
+                                                                 sl_stop_type=_sl_stop_type())
+                except Exception as e:
+                    res = {"ok": False, "problems": [f"{type(e).__name__}: {e}"]}
                 if res.get("ok"):
                     done.add("be")
                     if not res.get("unchanged"):
                         await self._broadcast(f"🛡 {sym}: ROI {roi:.1f}% → stop moved to breakeven.")
+                elif "be_warn" not in done:
+                    # Never fail silently: the guard retries every tick, so surface the reason once per position.
+                    done.add("be_warn")
+                    await self._broadcast(f"⚠️ {sym}: breakeven stop NOT set: {res.get('problems') or res.get('error') or res}")
             if roi >= trail_roi and "trail" not in done:
                 if pid not in trailing_ids:
                     from .trading import pos_direction

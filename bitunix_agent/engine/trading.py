@@ -81,9 +81,12 @@ class TradingEngine:
         acct = await self.rest.get_single_account(marginCoin=self.s.margin_coin)
         # Learn the account's real position mode so validation and the smart order shapes follow it
         # (docs: HEDGE uses tradeSide OPEN/CLOSE; ONE_WAY does not).
-        pm = str((acct or {}).get("positionMode") or "").upper()
+        pm_raw = str((acct or {}).get("positionMode") or "")
+        pm = pm_raw.strip().upper()
         if pm in ("ONE_WAY", "HEDGE"):
             self.rest.position_mode = pm
+        elif pm_raw:
+            log.warning("account positionMode %r not recognized; keeping %s", pm_raw, self.rest.position_mode)
         return acct
 
     async def position_mode(self) -> str:
@@ -106,12 +109,24 @@ class TradingEngine:
         return await self.rest.get_pending_positions(**kw) or []
 
     async def find_position(self, symbol: str, side: str | None = None, position_id: str | None = None) -> dict | None:
-        ps = await self.positions(symbol)
-        if position_id:
-            return next((p for p in ps if str(p["positionId"]) == str(position_id)), None)
-        if side:
-            ps = [p for p in ps if pos_direction(p) == direction(side)]
-        return ps[0] if len(ps) == 1 else (max(ps, key=lambda p: abs(D(p.get("qty", 0)))) if ps else None)
+        def pick(rows):
+            rows = rows or []
+            if position_id:
+                return next((p for p in rows if str(p.get("positionId")) == str(position_id)), None)
+            if side:
+                rows = [p for p in rows if pos_direction(p) == direction(side)]
+            return rows[0] if len(rows) == 1 else (max(rows, key=lambda p: abs(D(p.get("qty", 0)))) if rows else None)
+
+        hit = pick(await self.positions(symbol))
+        if hit is None and (position_id or side):
+            # The symbol-filtered query missed a live position (sub-account/filter quirks): retry unfiltered
+            # (docs: without subAccountId the list covers the main account + accessible sub-accounts) and
+            # match locally — by positionId when given, which is authoritative.
+            hit = pick(await self.positions())
+            if hit is not None:
+                log.warning("find_position(%s, side=%s, id=%s) only found the position unfiltered",
+                            symbol, side, position_id)
+        return hit
 
     async def mark_price(self, symbol: str) -> Decimal:
         symbol = normalize_symbol(symbol)
@@ -415,6 +430,12 @@ class TradingEngine:
             common["price"] = rules.round_price(price)
             common["effect"] = "GTC"
         pmode = await self.position_mode()
+        # The position's own mode (get_pending_positions returns positionMode per position) is authoritative for
+        # the close shape: a stale/wrong account-level mode must never send ONE_WAY params for a HEDGE
+        # position (or HEDGE params for a ONE_WAY one).
+        pos_mode = str(pos.get("positionMode") or "").strip().upper()
+        if pos_mode in ("ONE_WAY", "HEDGE"):
+            pmode = pos_mode
         if pmode == "ONE_WAY":
             # docs ONE_WAY: close by sending the opposite side with reduceOnly=true (no tradeSide/positionId)
             used = {**common, "side": "SELL" if is_long else "BUY", "reduceOnly": True}
@@ -576,23 +597,60 @@ class TradingEngine:
                 args.update(tpPrice=tp, tpStopType=tp_stop_type)
             if sl is not None:
                 args.update(slPrice=sl, slStopType=sl_stop_type)
+            sent, method = args, "place_position_tpsl_order"
             try:
                 if existing:
                     # Bitunix drops the side we leave out of a modify: moving only the SL (breakeven, trailing)
                     # used to delete the TP. Always resend the side that is not changing.
-                    res = await self.rest.modify_position_tpsl_order(**self._keep_other_side(args, existing, pos_qty))
-                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
-                res = await self.rest.place_position_tpsl_order(**args)
-                return {"ok": True, "method": "place_position_tpsl_order", "result": res}
+                    sent = self._keep_other_side(args, existing, pos_qty)
+                    method = "modify_position_tpsl_order"
+                    res = await self.rest.modify_position_tpsl_order(**sent)
+                else:
+                    res = await self.rest.place_position_tpsl_order(**args)
             except BitunixAPIError as e:
                 if not existing and e.code in (10002, 30011, 40004):
                     try:  # one position TP/SL per position: modify it, keeping its other side
                         existing = await self.rest.get_pending_tpsl_orders(symbol=symbol, positionId=pid) or []
                     except Exception:
                         existing = []
-                    res = await self.rest.modify_position_tpsl_order(**self._keep_other_side(args, existing, pos_qty))
-                    return {"ok": True, "method": "modify_position_tpsl_order", "result": res}
-                raise
+                    sent = self._keep_other_side(args, existing, pos_qty)
+                    method = "modify_position_tpsl_order"
+                    res = await self.rest.modify_position_tpsl_order(**sent)
+                else:
+                    raise
+            # A 200 response alone does not prove the stop actually moved on the exchange (the docs warn the
+            # same for modify_order): confirm the sent TP/SL prices in the pending list — briefly polling for
+            # propagation — before reporting success, so breakeven/trailing never claim "moved" when nothing moved.
+            if isinstance(res, dict) and res.get("dry_run"):
+                return {"ok": True, "method": method, "result": res}
+
+            def _eq(a, b):
+                try:
+                    return D(str(a)) == D(str(b))
+                except Exception:
+                    return False
+
+            applied = False
+            for attempt in range(4):
+                rows = await self.rest.get_pending_tpsl_orders(symbol=symbol, positionId=pid) or []
+                for o in rows:
+                    checks = []
+                    if "tpPrice" in sent:
+                        checks.append(_eq(o.get("tpPrice"), sent["tpPrice"]))
+                    if "slPrice" in sent:
+                        checks.append(_eq(o.get("slPrice"), sent["slPrice"]))
+                    if checks and all(checks):
+                        applied = True
+                        break
+                if applied or attempt == 3:
+                    break
+                await asyncio.sleep(0.5)
+            if not applied:
+                return {"ok": False, "stage": "verify", "method": method,
+                        "problems": [f"exchange accepted {method} but pending TP/SL does not show the sent "
+                                     "tpPrice/slPrice — stop NOT actually moved/placed yet"],
+                        "request": sent, "result": res}
+            return {"ok": True, "method": method, "verified": True, "result": res}
         q = D(qty) if qty is not None else D(pos["qty"]) * D(percent if percent is not None else 100) / 100
         q = min(rules.round_qty(q), D(pos["qty"]))
         args = {"symbol": symbol, "positionId": pid}
