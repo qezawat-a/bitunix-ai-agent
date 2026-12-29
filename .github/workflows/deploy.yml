@@ -1,0 +1,72 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, deploy]
+    timeout-minutes: 15
+    env:
+      DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+    steps:
+      - name: Deploy with Docker Compose
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DEPLOY_DIR" ]]; then
+            echo "Set the repository Actions variable DEPLOY_DIR to the deployment directory."
+            exit 1
+          fi
+          if [[ "$DEPLOY_DIR" == "/" || "$DEPLOY_DIR" == "$HOME" ]]; then
+            echo "DEPLOY_DIR must be a dedicated application directory."
+            exit 1
+          fi
+
+          mkdir -p "$DEPLOY_DIR"
+          if [[ ! -f "$DEPLOY_DIR/.env" ]]; then
+            echo "Create $DEPLOY_DIR/.env on the Ubuntu host before deploying."
+            exit 1
+          fi
+
+          if ! git -C "$DEPLOY_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            git -C "$DEPLOY_DIR" init
+          fi
+          if git -C "$DEPLOY_DIR" remote get-url origin >/dev/null 2>&1; then
+            git -C "$DEPLOY_DIR" remote set-url origin \
+              "https://github.com/${GITHUB_REPOSITORY}.git"
+          else
+            git -C "$DEPLOY_DIR" remote add origin \
+              "https://github.com/${GITHUB_REPOSITORY}.git"
+          fi
+
+          git -C "$DEPLOY_DIR" fetch --no-tags origin main
+          git -C "$DEPLOY_DIR" checkout -B main origin/main
+          git -C "$DEPLOY_DIR" reset --hard origin/main
+          git -C "$DEPLOY_DIR" clean -fd
+
+          cd "$DEPLOY_DIR"
+          docker compose -p bitunix-agent up -d --build
+
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:8080/health >/dev/null; then
+              echo "Deployment is healthy."
+              exit 0
+            fi
+            sleep 2
+          done
+
+          docker compose -p bitunix-agent logs --tail=100
+          echo "Deployment did not become healthy."
+          exit 1
