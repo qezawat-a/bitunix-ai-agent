@@ -855,6 +855,27 @@ class TradingEngine:
         off = entry * D(offset_pct) / 100
         long = pos_is_long(pos)
         sl = entry + off if long else entry - off
+        # Placeability clamp: the exchange rejects a LONG stop at/above mark (30010...) and a SHORT stop
+        # at/below mark. If price retraced to the breakeven level before we act, place the highest stop it
+        # will accept (just inside mark, never below true breakeven/entry while price is still on the profit
+        # side); if price already fell through entry, don't lock in a loss — report not-ok so the guard
+        # retries if/when price recovers, instead of failing with a raw validation problem.
+        try:
+            rules = await self.symbols.get(normalize_symbol(symbol))
+            mark = await self.mark_price(symbol)
+            step = rules.price_step
+            if long and sl >= mark:
+                if mark <= entry:
+                    return {"ok": False, "problems": [f"price {mark} already at/below entry {entry}; "
+                                                      "breakeven stop not placeable above entry right now"]}
+                sl = max(entry, mark - step)
+            elif not long and sl <= mark:
+                if mark >= entry:
+                    return {"ok": False, "problems": [f"price {mark} already at/above entry {entry}; "
+                                                      "breakeven stop not placeable below entry right now"]}
+                sl = min(entry, mark + step)
+        except Exception:
+            pass  # set_tpsl re-checks against mark and surfaces any real problem
         # Never loosen: if the current stop is already at/above breakeven (long) or at/below it (short), keep it.
         try:
             cur = await self.current_stop(symbol, pos["positionId"], long)
