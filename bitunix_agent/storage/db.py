@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS trailing (position_id TEXT PRIMARY KEY, chat_id TEXT,
 CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT, ts REAL);
 CREATE TABLE IF NOT EXISTS chats (chat_id TEXT PRIMARY KEY, channel TEXT, address TEXT, ts REAL);
 CREATE TABLE IF NOT EXISTS drawings (symbol TEXT PRIMARY KEY, data TEXT, ts REAL);
+CREATE TABLE IF NOT EXISTS stop_orders (id TEXT PRIMARY KEY, chat_id TEXT, symbol TEXT, side TEXT, kind TEXT, trigger_price REAL, op TEXT, price_type TEXT, args TEXT, active INTEGER, created REAL, fired REAL, result TEXT);
 """
 
 
@@ -186,3 +187,30 @@ class DB:
             except (ValueError, TypeError):
                 pass
         return out
+
+    # ---------------------------------------------------------------- stop / stop-limit entries (kept by the agent)
+    def add_stop_order(self, chat_id, symbol, side, kind, trigger_price, op, price_type, args: dict) -> str:
+        sid = uuid.uuid4().hex[:8]
+        self._x("INSERT INTO stop_orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, chat_id, symbol, side, kind, float(trigger_price), op, price_type, json.dumps(args, default=str), 1, time.time(), None, None))
+        return sid
+
+    def stop_orders(self, active_only=True, symbol: str | None = None) -> list[dict]:
+        q, a = "SELECT * FROM stop_orders WHERE 1=1", []
+        if active_only:
+            q += " AND active=1"
+        if symbol:
+            q += " AND symbol=?"; a.append(symbol)
+        out = []
+        for r in self._x(q + " ORDER BY created", tuple(a)):
+            d = dict(r)
+            try:
+                d["args"] = json.loads(d.get("args") or "{}")
+            except ValueError:
+                d["args"] = {}
+            out.append(d)
+        return out
+
+    def finish_stop_order(self, sid: str, result: Any = None, cancelled: bool = False):
+        self._x("UPDATE stop_orders SET active=0, fired=?, result=? WHERE id=?",
+                (None if cancelled else time.time(), json.dumps(result, default=str)[:4000] if result is not None else ("cancelled" if cancelled else None), sid))

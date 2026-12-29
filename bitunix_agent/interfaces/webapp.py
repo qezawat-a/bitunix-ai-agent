@@ -11,6 +11,9 @@ Routes (added to the HTTP API app):
   GET  /v1/webapp/config         agent name, dry-run, watch symbols, symbols with positions
   GET/PUT /v1/webapp/drawings/{symbol}  chart drawings (trend/ray/hline/zone/fib/long-short) the agent can read
   GET  /v1/webapp/scanner        scanner status and last signals (same text as /scanner)
+  GET  /v1/webapp/symbols        every futures pair with last price, 24h change, quote volume, precision, max leverage
+  GET  /v1/webapp/symbol/{symbol}  order-ticket context: rules, leverage & margin mode, balance, fee rates, stop entries
+  GET  /v1/webapp/history        ?symbol=&limit= fills (history trades), order history, closed positions
   GET  /v1/klines/{symbol}       ?interval=15m&limit=600 closed candles, oldest first (REST, paged by 200)
   WS   /v1/market?symbol=&interval=&token=   live relay of Bitunix public kline + depth_book15 + ticker
        (its own Bitunix socket per viewer, so the agent's own kline subscriptions are never switched)
@@ -43,6 +46,46 @@ INIT_DATA_MAX_AGE = 24 * 3600
 WEBAPP_CHAT_ID = "webapp"
 KLINE_PAGE = 200  # Bitunix REST maximum per call
 KLINE_MAX = 1500
+SYMBOLS_TTL = 10      # seconds the merged pairs+tickers list is reused
+TAKER_FEE = float(os.getenv("BITUNIX_TAKER_FEE", "0.0006"))   # Bitunix futures base rates; set your VIP rates in env
+MAKER_FEE = float(os.getenv("BITUNIX_MAKER_FEE", "0.0002"))
+
+
+def _f(v, default=0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _rows(x) -> list:
+    """List out of the shapes Bitunix uses for paged lists ({orderList|tradeList|positionList|list: [...]})."""
+    if isinstance(x, list):
+        return x
+    if isinstance(x, dict):
+        for k in ("tradeList", "orderList", "positionList", "list", "data"):
+            if isinstance(x.get(k), list):
+                return x[k]
+    return []
+
+
+def merge_symbols(pairs: list, tickers: list) -> list[dict]:
+    """One row per trading pair: last price, 24h change % (vs the ticker's open), quote volume, rules the page needs."""
+    tick = {t.get("symbol"): t for t in tickers or [] if isinstance(t, dict)}
+    out = []
+    for p in pairs or []:
+        sym = p.get("symbol")
+        if not sym or str(p.get("symbolStatus", "OPEN")).upper() not in ("OPEN", ""):
+            continue
+        t = tick.get(sym, {})
+        last = _f(t.get("lastPrice") or t.get("last"))
+        op = _f(t.get("open"))
+        out.append({"s": sym, "base": p.get("base", ""), "last": last, "chg": round((last / op - 1) * 100, 3) if op and last else 0.0,
+                    "qv": _f(t.get("quoteVol")), "mark": _f(t.get("markPrice")), "maxLev": int(_f(p.get("maxLeverage"), 1)),
+                    "pp": int(_f(p.get("quotePrecision"), 4)), "bp": int(_f(p.get("basePrecision"), 4)),
+                    "minQty": _f(p.get("minTradeVolume")), "api": bool(p.get("isApiSupported", True))})
+    out.sort(key=lambda r: -r["qv"])
+    return out
 
 
 # ------------------------------------------------------------------ auth helpers
@@ -287,12 +330,72 @@ def install(agent, routes: list, guarded, json_resp, body_of):
             return {"ok": True, "symbol": sym, "count": len(items), "items": items}
         return {"symbol": sym, "items": agent.db.drawings(sym)}
 
+    sym_cache: dict = {"t": 0.0, "rows": []}
+
+    async def symbols(req: Request):
+        if time.time() - sym_cache["t"] > SYMBOLS_TTL or not sym_cache["rows"]:
+            pairs, tickers = await asyncio.gather(agent.rest.get_trading_pairs(), agent.rest.get_tickers(), return_exceptions=True)
+            if isinstance(pairs, Exception):
+                if sym_cache["rows"]:
+                    return {"symbols": sym_cache["rows"], "stale": True}
+                return {"ok": False, "error": type(pairs).__name__, "detail": str(pairs), "symbols": []}
+            sym_cache["rows"] = merge_symbols(pairs, [] if isinstance(tickers, Exception) else tickers)
+            sym_cache["t"] = time.time()
+        return {"symbols": sym_cache["rows"], "count": len(sym_cache["rows"])}
+
+    async def symbol_info(req: Request):
+        sym = normalize_symbol(req.path_params["symbol"])
+        out: dict = {"symbol": sym, "fees": {"taker": TAKER_FEE, "maker": MAKER_FEE,
+                                             "note": "base rates (BITUNIX_TAKER_FEE / BITUNIX_MAKER_FEE to change)"},
+                     "dry_run": agent.rest.dry_run, "confirm_trades": agent.settings.confirm_trades}
+        try:
+            r = await agent.engine.symbols.get(sym)
+            out["rules"] = {"base": r.base, "pp": r.quote_precision, "bp": r.base_precision, "minQty": float(r.min_trade_volume),
+                            "maxLev": r.max_leverage, "minLev": r.min_leverage, "defLev": r.default_leverage,
+                            "maxMarketQty": float(r.max_market_order_volume), "maxLimitQty": float(r.max_limit_order_volume),
+                            "status": r.symbol_status, "api": r.is_api_supported}
+        except Exception as e:  # noqa: BLE001
+            out["rules_error"] = str(e)
+        lm, acct, pm = await asyncio.gather(agent.rest.get_leverage_margin_mode(symbol=sym, marginCoin=agent.settings.margin_coin),
+                                            agent.engine.account(), agent.engine.position_mode(), return_exceptions=True)
+        if isinstance(lm, dict):
+            out["leverage"] = int(_f(lm.get("leverage"), 0)) or None
+            out["margin_mode"] = lm.get("marginMode")
+        else:
+            out["leverage_error"] = str(lm)
+        if isinstance(acct, dict):
+            out["available"] = _f(acct.get("available"))
+        else:
+            out["account_error"] = str(acct)
+        out["position_mode"] = pm if isinstance(pm, str) else None
+        out["stop_orders"] = agent.db.stop_orders(symbol=sym)
+        return out
+
+    async def history(req: Request):
+        q = req.query_params
+        sym = normalize_symbol(q["symbol"]) if q.get("symbol") else None
+        try:
+            limit = max(1, min(100, int(q.get("limit", 50))))
+        except ValueError:
+            limit = 50
+        kw = {"limit": limit, **({"symbol": sym} if sym else {})}
+        fills, orders, positions = await asyncio.gather(agent.rest.get_history_trades(**kw), agent.rest.get_history_orders(**kw),
+                                                        agent.rest.get_history_positions(**kw), return_exceptions=True)
+
+        def pack(x):
+            return {"error": str(x)} if isinstance(x, Exception) else _rows(x)
+        return {"symbol": sym, "fills": pack(fills), "orders": pack(orders), "positions": pack(positions),
+                "stop_orders": agent.db.stop_orders(active_only=False, symbol=sym)[-limit:]}
+
     routes[:0] = [Route("/app", page), Route("/app/", page), Route("/app/opentick-engine.js", engine_js)]
     routes += [
         Route("/v1/webapp/auth", auth, methods=["POST"]),
         Route("/v1/webapp/config", guarded(config)),
         Route("/v1/klines/{symbol}", guarded(klines)),
         Route("/v1/webapp/scanner", guarded(scanner)),
+        Route("/v1/webapp/symbols", guarded(symbols)),
+        Route("/v1/webapp/symbol/{symbol}", guarded(symbol_info)),
+        Route("/v1/webapp/history", guarded(history)),
         Route("/v1/webapp/drawings/{symbol}", guarded(drawings), methods=["GET", "PUT"]),
         WebSocketRoute("/v1/market", market),
     ]

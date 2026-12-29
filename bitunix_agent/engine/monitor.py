@@ -79,6 +79,7 @@ class Monitor:
                         self.db.fire_alert(a["id"], bool(a["repeat"]))
                         await self._broadcast(f"🔔 Alert {a['id']}: {a['symbol']} {a['kind']} {cur} {a['op']} {v}. {a['note'] or ''}".strip(), a["chat_id"])
                 await self._drawing_alerts()
+                await self._stop_orders()
             except Exception:
                 log.exception("alerts loop")
             await asyncio.sleep(self.poll)
@@ -109,6 +110,32 @@ class Monitor:
                                       f"({'up' if cur > last else 'down'}, price {cur:.6g}).", None)
             if changed:
                 self.db.set_drawings(sym, items)
+
+    # ---------------------------------------------------------------- stop / stop-limit entries
+    async def _stop_orders(self):
+        """STOP / STOP-LIMIT entries placed with place_stop_order (Bitunix has no native stop entry): when the trigger
+        is reached, open the position with open_position (MARKET, or LIMIT at the stored limit price). The order was
+        confirmed when it was placed; the risk guard and dry-run still apply now."""
+        prices: dict[tuple, Decimal] = {}
+        for o in self.db.stop_orders():
+            key = (o["symbol"], o.get("price_type") or "LAST_PRICE")
+            if key not in prices:
+                prices[key] = await (self.engine.mark_price(o["symbol"]) if key[1].startswith("MARK") else self._price(o["symbol"]))
+            cur, trig = prices[key], D(o["trigger_price"])
+            if not ((o["op"] == ">=" and cur >= trig) or (o["op"] == "<=" and cur <= trig)):
+                continue
+            self.db.finish_stop_order(o["id"], {"triggered_at": str(cur)})   # mark first: never fire twice
+            args = dict(o["args"] or {})
+            try:
+                res = await self.engine.open_position(**args)
+            except Exception as e:  # noqa: BLE001
+                res = {"ok": False, "error": type(e).__name__, "detail": str(e)}
+            ok = isinstance(res, dict) and res.get("ok") is not False
+            self.db.finish_stop_order(o["id"], {"triggered_at": str(cur), "result": res})
+            self.db.journal(o["chat_id"], "stop_order_triggered", {"stop_order_id": o["id"], **args}, res, ok)
+            why = "" if ok else f" but the order failed: {res.get('problems') or res.get('detail') or res.get('reason') or res.get('error')}"
+            await self._broadcast(f"⚡ {o['kind'].replace('_', '-')} {o['side']} {o['symbol']} triggered at {cur} "
+                                  f"(trigger {trig}){why}.", o["chat_id"])
 
     # ---------------------------------------------------------------- trailing stops
     async def _trailing_loop(self):

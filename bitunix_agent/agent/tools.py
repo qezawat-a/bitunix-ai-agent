@@ -247,6 +247,64 @@ def build_tools() -> dict[str, Tool]:
     async def _ctpsl(ctx, symbol, order_id):
         return await ctx.services.engine.cancel_tpsl(symbol=symbol, order_id=order_id)
 
+    @add("cancel_order", "Cancel one pending (limit) order by order_id or client_id (official cancel_orders).",
+         _obj({"symbol": S, "order_id": S, "client_id": S}, ["symbol"]), mutating=True)
+    async def _cord(ctx, symbol, order_id=None, client_id=None):
+        if not order_id and not client_id:
+            return {"ok": False, "problems": ["give order_id or client_id"]}
+        item = {"orderId": str(order_id)} if order_id else {"clientId": str(client_id)}
+        res = await ctx.services.rest.cancel_orders(symbol=normalize_symbol(symbol), orderList=[item])
+        failed = (res or {}).get("failureList") if isinstance(res, dict) else None
+        return {"ok": not failed, "result": res, **({"problems": [str(f) for f in failed]} if failed else {})}
+
+    stop_props = {k: trade_props[k] for k in ("symbol", "side", "qty", "notional_usdt", "margin_usdt", "risk_usdt", "risk_pct",
+                                              "leverage", "margin_mode", "take_profit", "stop_loss")}
+
+    @add("place_stop_order", "STOP or STOP-LIMIT entry. Bitunix futures has no native stop-entry order, so the agent keeps it "
+         "and watches the price itself (every few seconds): when trigger_price is reached (crossing from where price is now) "
+         "it opens the position with open_position - at MARKET for kind=STOP, or a LIMIT order at limit_price for "
+         "kind=STOP_LIMIT. Same sizing/TP/SL/leverage args and the same risk guard as open_position. Not visible on the "
+         "exchange; list_stop_orders / cancel_stop_order manage it. Needs the agent running.",
+         _obj({**stop_props, "kind": {"type": "string", "enum": ["STOP", "STOP_LIMIT"]}, "trigger_price": N, "limit_price": N,
+               "price_type": {"type": "string", "enum": ["LAST_PRICE", "MARK_PRICE"], "description": "price that triggers it (default LAST_PRICE)"}},
+              ["symbol", "side", "kind", "trigger_price"]), mutating=True)
+    async def _pstop(ctx, symbol, side, kind, trigger_price, limit_price=None, price_type="LAST_PRICE", **a):
+        eng = ctx.services.engine
+        sym = normalize_symbol(symbol)
+        kind = str(kind).upper().replace("-", "_")
+        side_d = "LONG" if str(side).upper() in ("LONG", "BUY") else "SHORT"
+        if kind not in ("STOP", "STOP_LIMIT"):
+            return {"ok": False, "problems": ["kind must be STOP or STOP_LIMIT"]}
+        if kind == "STOP_LIMIT" and limit_price is None:
+            return {"ok": False, "problems": ["STOP_LIMIT needs limit_price"]}
+        if not any(a.get(k) for k in ("qty", "notional_usdt", "margin_usdt", "risk_usdt", "risk_pct")):
+            return {"ok": False, "problems": ["give a size: qty, notional_usdt, margin_usdt, risk_usdt or risk_pct"]}
+        rules = await eng.symbols.get(sym)
+        trig = rules.round_price(trigger_price)
+        cur = await (eng.mark_price(sym) if str(price_type).upper().startswith("MARK") else eng.last_price(sym))
+        if trig == cur:
+            return {"ok": False, "problems": [f"trigger {trig} equals the current price: use a market order"]}
+        op = ">=" if trig > cur else "<="
+        args = {k: v for k, v in a.items() if v is not None}
+        args.update({"symbol": sym, "side": side_d, "order_type": "LIMIT" if kind == "STOP_LIMIT" else "MARKET"})
+        if kind == "STOP_LIMIT":
+            args["price"] = str(rules.round_price(limit_price))
+        sid = ctx.services.db.add_stop_order(ctx.chat_id, sym, side_d, kind, trig, op, str(price_type).upper(), args)
+        return {"ok": True, "stop_order_id": sid, "symbol": sym, "side": side_d, "kind": kind, "trigger": str(trig),
+                "triggers_when": f"price {op} {trig} (now {cur})", "then": args,
+                "note": "Kept by the agent (no native stop entry on Bitunix); fires within a few seconds of the trigger."}
+
+    @add("list_stop_orders", "Pending STOP / STOP-LIMIT entries the agent is watching (see place_stop_order).", _obj({"symbol": S}))
+    async def _lstop(ctx, symbol=None):
+        return ctx.services.db.stop_orders(symbol=normalize_symbol(symbol) if symbol else None)
+
+    @add("cancel_stop_order", "Cancel a pending STOP / STOP-LIMIT entry kept by the agent.", _obj({"stop_order_id": S}, ["stop_order_id"]))
+    async def _cstop(ctx, stop_order_id):
+        if not any(o["id"] == stop_order_id for o in ctx.services.db.stop_orders()):
+            return {"ok": False, "problems": [f"no active stop order {stop_order_id}"]}
+        ctx.services.db.finish_stop_order(stop_order_id, cancelled=True)
+        return {"ok": True, "cancelled": stop_order_id}
+
     @add("modify_tpsl_order", "Modify an existing TP/SL order by its order_id (official modify_tpsl_order): give tp_price and/or "
          "sl_price plus tp_qty and/or sl_qty; LIMIT trigger orders also need tp_order_price/sl_order_price.",
          _obj({"order_id": S, "tp_price": N, "sl_price": N,
