@@ -219,4 +219,8 @@ async def test_persian_margin_command_sets_scanner_margin_pct(agent):
     assert agent.store.get("RISK_MAX_RISK_PER_TRADE_PCT") is None
     r2 = await agent._local_command("set margin to 50%")
     assert "SCANNER_MARGIN_PCT = 50" in r2, r2
+    r3 = await agent._local_command("مارجین رو بذار ۷۰٪ کن")
+    assert "SCANNER_MARGIN_PCT = 70" in r3, r3
+    r4 = await agent._local_command("/margin ۴۰٪")
+    assert "SCANNER_MARGIN_PCT = 40" in r4, r4
     await agent.stop()

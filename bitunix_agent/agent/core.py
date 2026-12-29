@@ -407,7 +407,7 @@ class Agent:
         # "margin 96%" to RISK_MAX_RISK_PER_TRADE_PCT; e.g. «مارجین رو ۹۶ درصد کن» or "set margin to 96%".
         digit_map = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫", "01234567890123456789.")
         nt = t.translate(digit_map)
-        mp = (re.search(r"(?:scanner\s+)?margin\s*(?:to|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent\b)", nt, re.I)
+        mp = (re.search(r"(?:scanner\s+)?margin\s*(?:to|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent\b|٪|درصد)", nt, re.I)
               or re.search(r"(?:مارجین|مارجن)[^0-9]{0,40}?(\d+(?:\.\d+)?)\s*(?:درصد|٪|%)", nt))
         if mp:
             pct = mp.group(1)
@@ -658,8 +658,8 @@ class Agent:
                      f"RISK_MAX_RISK_PER_TRADE_PCT = {env('RISK_MAX_RISK_PER_TRADE_PCT', '0')}"]
             if arg:
                 a = arg.split()[0]
-                if a.endswith("%"):
-                    lines.append(await set_setting("SCANNER_MARGIN_PCT", a[:-1]))
+                if a.endswith(("%", "٪")) or arg.rstrip().endswith("درصد"):
+                    lines.append(await set_setting("SCANNER_MARGIN_PCT", a.rstrip("%٪")))
                 else:
                     lines.append(await set_setting("SCANNER_MARGIN_USDT", a))
             else:
