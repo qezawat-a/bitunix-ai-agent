@@ -179,13 +179,30 @@ Without `DATABASE_URL`, attach a Volume at `/app/data` instead, or everything se
 One page, two ways to open it: a Telegram **Mini App** and a normal **browser** tab. It is served by the
 agent itself at `/app` — nothing else to deploy.
 
-- **Live chart** from Bitunix: 1m…1d, candles + volume, OpenTick indicators (EMA 20/50/200, SMA 50, Bollinger, VWAP,
-  RSI, MACD, Stochastic, ATR), OpenTick drawing tools, auto support/resistance, pan + pinch-zoom, candle countdown. Your position's **entry, TP, SL and liquidation** are drawn on the chart.
-- **Order book** (15 levels, spread, imbalance), live ticker.
-- **Positions**: PnL / ROI, close 50% / all, edit TP / SL, stop to breakeven — every action asks for a confirmation.
-- **Orders**, **Account / risk**, **Signals** (analysis on one or several timeframes, scanner status), **Journal**.
-- **Chat**: in the browser there is a chat tab; inside Telegram the chat is the bot itself.
+- **Symbol menu** (tap the symbol): every Bitunix futures pair with last price and 24h change, search, ★ favourites,
+  top gainers / losers, symbols with an open position on top.
+- **Live chart** from Bitunix: 1m…1w, candles + volume, OpenTick indicators with adjustable periods (ƒx menu: EMA ×3,
+  SMA, Bollinger, VWAP, volume, swing levels, RSI, MACD, Stochastic, ATR), OpenTick drawing tools, crosshair with OHLC
+  (long-press on touch), last / bid / ask tags, pan + pinch-zoom, ⇥ Live, candle countdown, **bar replay**
+  (pick a bar, play 1×/2×/5×/10×, step, exit — chart only).
+- **Trading on the chart**: entry line with side / size / PnL and ✕ to close, liquidation line, TP and SL lines you
+  **drag** to move (✕ removes), **+TP / +SL** handles on the position tag, open orders (drag = modify_order, ✕ = cancel),
+  stop entries and price alerts as lines. Tap a line for its actions (close 25/50/100 %, TP/SL, breakeven, reverse, margin).
+- **Order ticket** (Buy / Sell under the chart): Market / Limit / Stop / Stop-Limit, size in USDT margin or coin,
+  25/50/75/100 % of available, leverage + cross/isolated, TP / SL, notional, margin, est. fee, est. liquidation, R:R.
+  Stop and Stop-Limit are kept by the agent (Bitunix has no native stop entry): `place_stop_order` fires
+  `open_position` when the trigger is crossed. Fee rates: `BITUNIX_TAKER_FEE` / `BITUNIX_MAKER_FEE` (default 0.06 % / 0.02 %).
+- **Order book** (Book): 15 levels with cumulative size, spread, imbalance; tap a level to put its price in the ticket.
+- Tabs: **Positions** (close 25/50/100 %, TP/SL, breakeven, reverse, isolated margin), **Orders** (open orders edit /
+  cancel, TP/SL orders, stop entries), **Fills**, **History** (closed positions, order history), **Alerts** (create /
+  delete price, mark, PnL, funding alerts; line alerts), **Signals**, **Account / risk**, **Journal**, **Chat**.
+- Every trading action shows a summary and asks first; DRY_RUN, the risk guard and the confirmation mode still apply,
+  and their answers are shown.
 - Live account events (fills, TP/SL hits, notifications) refresh the page by themselves.
+
+To work on the page without an exchange account: `PYTHONPATH=. python tools/webapp_preview.py` (fake exchange,
+DRY_RUN) and open `http://127.0.0.1:8765/app?token=preview`; `tools/webapp_interact.py` drives it like a phone
+(Playwright, Chromium or Firefox) and checks the chart, lines, ticket, replay and menus.
 
 What to set (Railway Variables or `.env`):
 
@@ -197,7 +214,7 @@ What to set (Railway Variables or `.env`):
 | `WEBAPP_URL` | only off Railway | `https://your-domain/app` (Railway uses its generated domain automatically) |
 | `WEBAPP_MENU_BUTTON` | optional | `on` = menu button opens the web app |
 
-No new database setup: drawings are stored in the same database (a `drawings` table is created by itself).
+No new database setup: drawings and stop entries are stored in the same database (`drawings` and `stop_orders` tables are created by themselves).
 
 Open it:
 

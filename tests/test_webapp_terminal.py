@@ -132,3 +132,24 @@ def test_stop_limit_validation_and_cancel():
         assert not [p for p, _ in fx.posted if p.endswith("/trade/place_order")]
 
     asyncio.run(run())
+
+
+def test_app_page_has_terminal_parts_and_parses():
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from bitunix_agent.interfaces.webapp import PAGE
+    html = PAGE.read_text(encoding="utf-8")
+    for part in ('id="symBtn"', 'id="symMenu"', 'id="ticket"', 'id="tkSubmit"', 'id="indMenu"', 'id="replayBar"', 'id="liveBtn"',
+                 'data-tab="fills"', 'data-tab="hist"', 'data-tab="alerts"', "'1w'", "place_stop_order", "ResizeObserver"):
+        assert part in html, part
+    assert "<datalist" not in html  # Firefox Android never showed it: the arrow did nothing
+    node = shutil.which("node")
+    if not node:
+        return
+    js = re.search(r"<script>\n'use strict';(.*)</script>", html, re.S).group(1)
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+        f.write(js)
+    r = subprocess.run([node, "--check", f.name], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
