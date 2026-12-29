@@ -37,7 +37,7 @@ DEFAULTS = {
     "SCANNER_MIN_CONF": "80", "SCANNER_TF_MIN_CONF": "60", "SCANNER_MIN_STRATEGIES": "2", "SCANNER_TF_AGREE": "3",
     "SCANNER_LEVERAGE": "40", "SCANNER_MARGIN_MODE": "CROSS", "SCANNER_MARGIN_USDT": "90", "SCANNER_MARGIN_PCT": "0",
     "SCANNER_SCAN_SEC": "15", "SCANNER_REPORT_SEC": "60", "SCANNER_MAX_POSITIONS": "1",
-    "SCANNER_TPSL_TRIGGER": "LAST_PRICE",
+    "SCANNER_TPSL_TRIGGER": "LAST_PRICE", "SCANNER_COOLDOWN_SEC": "120",
 }
 
 
@@ -163,6 +163,8 @@ class Scanner:
         self.last: dict[str, dict] = {}
         self._last_report = 0.0
         self._last_entry: dict[str, float] = {}
+        self._seen_positions: dict[str, str] = {}   # symbol -> positionId seen open on the previous tick
+        self._last_close: dict[str, float] = {}     # symbol -> ts when its position was last seen closing
 
     async def candles(self, symbol: str, interval: str) -> list[dict]:
         cs = list(await self.engine.rest.get_kline(symbol=symbol, interval=interval, limit=200, type="LAST_PRICE") or [])
@@ -188,7 +190,23 @@ class Scanner:
         self.last[symbol] = res
         return res
 
+    async def _watch_closes(self):
+        """Stamp the close time of any position that disappeared since the last tick (per symbol),
+        so enter() can enforce a cooldown instead of instantly re-entering the same churned symbol."""
+        try:
+            open_now = {}
+            for p in await self.engine.positions() or []:
+                if p.get("positionId") and p.get("symbol"):
+                    open_now.setdefault(str(p["symbol"]).upper(), str(p["positionId"]))
+        except Exception:
+            return
+        for sym, pid in list(self._seen_positions.items()):
+            if open_now.get(sym) != pid:
+                self._last_close[sym] = time.time()
+        self._seen_positions = open_now
+
     async def tick(self) -> list[dict]:
+        await self._watch_closes()
         out = []
         for sym in [s.strip().upper() for s in cfg("SCANNER_SYMBOLS").split(",") if s.strip()]:
             try:
@@ -211,6 +229,11 @@ class Scanner:
             return {"ok": False, "skipped": f"{len(positions)} position(s) open (max {int(cfg_f('SCANNER_MAX_POSITIONS'))})"}
         if time.time() - self._last_entry.get(symbol, 0) < 30:   # never fire twice on the same tick burst
             return {"ok": False, "skipped": "entry sent less than 30 s ago"}
+        cd = cfg_f("SCANNER_COOLDOWN_SEC")
+        if cd > 0 and time.time() - self._last_close.get(symbol, 0) < cd:
+            # A just-closed trade (often a breakeven/trailing scratch) must not instantly re-enter on the
+            # same signal — that churn pays fees every round trip and bleeds the balance.
+            return {"ok": False, "skipped": f"cooldown after last close on {symbol} ({cd:g}s)"}
         lev = int(cfg_f("SCANNER_LEVERAGE"))
         price = float(await self.engine.last_price(symbol))
         tfs = res["timeframes"]

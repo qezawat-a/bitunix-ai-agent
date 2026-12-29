@@ -840,6 +840,20 @@ class TradingEngine:
         With long given: the highest stop for a long, the lowest for a short."""
         orders = await self.rest.get_pending_tpsl_orders(symbol=normalize_symbol(symbol), positionId=position_id) or []
         stops = [D(o["slPrice"]) for o in orders if o.get("slPrice") not in (None, "", "0", 0)]
+        # The tpsl WebSocket push is the faster source (docs: confirm TP/SL changes there); the REST
+        # pending list lags behind a just-placed stop, which used to cause redundant modify attempts
+        # that the exchange then rejected (30028) even though the stop was already in place.
+        ws = getattr(self, "ws", None)
+        if ws is not None:
+            for o in getattr(ws, "tpsl", {}).values():
+                if o.get("positionId") is not None and str(o.get("positionId")) != str(position_id):
+                    continue
+                if o.get("slPrice") in (None, "", "0", 0):
+                    continue
+                try:
+                    stops.append(D(o["slPrice"]))
+                except Exception:
+                    pass
         if not stops:
             return None
         if long is None:
@@ -863,17 +877,24 @@ class TradingEngine:
         try:
             rules = await self.symbols.get(normalize_symbol(symbol))
             mark = await self.mark_price(symbol)
+            try:
+                last = await self.last_price(symbol)
+            except Exception:
+                last = mark
+            # The exchange validates stops against BOTH mark (30029) and last (30028) — use the
+            # conservative side so the placed stop passes either check.
+            ref = min(mark, last) if long else max(mark, last)
             step = rules.price_step
-            if long and sl >= mark:
-                if mark <= entry:
-                    return {"ok": False, "problems": [f"price {mark} already at/below entry {entry}; "
+            if long and sl >= ref:
+                if ref <= entry:
+                    return {"ok": False, "problems": [f"price {ref} already at/below entry {entry}; "
                                                       "breakeven stop not placeable above entry right now"]}
-                sl = max(entry, mark - step)
-            elif not long and sl <= mark:
-                if mark >= entry:
-                    return {"ok": False, "problems": [f"price {mark} already at/above entry {entry}; "
+                sl = max(entry, ref - step)
+            elif not long and sl <= ref:
+                if ref >= entry:
+                    return {"ok": False, "problems": [f"price {ref} already at/above entry {entry}; "
                                                       "breakeven stop not placeable below entry right now"]}
-                sl = min(entry, mark + step)
+                sl = min(entry, ref + step)
         except Exception:
             pass  # set_tpsl re-checks against mark and surfaces any real problem
         # Never loosen: if the current stop is already at/above breakeven (long) or at/below it (short), keep it.

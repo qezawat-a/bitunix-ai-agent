@@ -126,7 +126,8 @@ def register(tools: dict[str, Tool], agent) -> None:
          "Do NOT write your own scanner code or schedule_task for this.",
          _obj({"enabled": B, "symbols": S, "timeframes": S, "min_confidence": N, "tf_min_confidence": N,
                "min_strategies": I, "tf_agree": I, "leverage": I, "margin_mode": S, "margin_usdt": N, "scan_sec": N,
-               "report_sec": N, "max_positions": I, "tpsl_trigger": S, "breakeven_roi": N, "trailing_roi": N}, []))
+               "report_sec": N, "max_positions": I, "tpsl_trigger": S, "breakeven_roi": N, "trailing_roi": N,
+               "cooldown_sec": N}, []))
     async def _cfg_scanner(ctx, **kw):
         from ..engine import scanner as sc
         keys = {"enabled": "SCANNER", "symbols": "SCANNER_SYMBOLS", "timeframes": "SCANNER_TIMEFRAMES",
@@ -134,7 +135,8 @@ def register(tools: dict[str, Tool], agent) -> None:
                 "min_strategies": "SCANNER_MIN_STRATEGIES", "tf_agree": "SCANNER_TF_AGREE", "leverage": "SCANNER_LEVERAGE",
                 "margin_mode": "SCANNER_MARGIN_MODE", "margin_usdt": "SCANNER_MARGIN_USDT", "scan_sec": "SCANNER_SCAN_SEC",
                 "report_sec": "SCANNER_REPORT_SEC", "max_positions": "SCANNER_MAX_POSITIONS",
-                "tpsl_trigger": "SCANNER_TPSL_TRIGGER", "breakeven_roi": "AUTO_GUARD_BE_ROI", "trailing_roi": "AUTO_GUARD_TRAIL_ROI"}
+                "tpsl_trigger": "SCANNER_TPSL_TRIGGER", "breakeven_roi": "AUTO_GUARD_BE_ROI", "trailing_roi": "AUTO_GUARD_TRAIL_ROI",
+                "cooldown_sec": "SCANNER_COOLDOWN_SEC"}
         changed = {}
         for k, v in kw.items():
             if k not in keys or v is None:
