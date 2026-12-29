@@ -15,6 +15,13 @@ ENTRY GATE (all must hold, every number is a setting):
   - each of them has >= SCANNER_MIN_STRATEGIES votes and confidence >= SCANNER_TF_MIN_CONF,
   - the average confidence of the timeframes is >= SCANNER_MIN_CONF,
   - fewer than SCANNER_MAX_POSITIONS positions are open.
+  - the gate has passed on SCANNER_CONFIRM_TICKS consecutive scans (persistence — a 1-second spike
+    cannot survive two scans, while a real move needs no fixed cooldown to re-enter),
+  - entry_quality() rejects wick spikes, instantaneous jumps, EMA-extension chasing, thin volume,
+    and trades against the slowest timeframe,
+  - auto-entry pauses for SCANNER_LOSS_HALT_SEC after SCANNER_MAX_LOSS_STREAK consecutive losing closes.
+Votes use CLOSED candles only: appending the same live tick to every timeframe made 3/3 agreement
+just one data point echoed 15 times, so a 1-second spike opened a market order at its peak.
 Then it opens a MARKET order right away (no waiting for the user) with SCANNER_MARGIN_USDT margin (capped by the
 available balance, raised to the exchange minimum when that fits), SCANNER_LEVERAGE, SCANNER_MARGIN_MODE, and TP/SL
 from the signal: SL behind the nearest swing (min 1.2 ATR, max 3 ATR, always inside the liquidation distance),
@@ -37,7 +44,9 @@ DEFAULTS = {
     "SCANNER_MIN_CONF": "80", "SCANNER_TF_MIN_CONF": "60", "SCANNER_MIN_STRATEGIES": "2", "SCANNER_TF_AGREE": "3",
     "SCANNER_LEVERAGE": "40", "SCANNER_MARGIN_MODE": "CROSS", "SCANNER_MARGIN_USDT": "90", "SCANNER_MARGIN_PCT": "0",
     "SCANNER_SCAN_SEC": "15", "SCANNER_REPORT_SEC": "60", "SCANNER_MAX_POSITIONS": "1",
-    "SCANNER_TPSL_TRIGGER": "LAST_PRICE", "SCANNER_COOLDOWN_SEC": "120",
+    "SCANNER_TPSL_TRIGGER": "LAST_PRICE", "SCANNER_COOLDOWN_SEC": "0",
+    "SCANNER_CONFIRM_TICKS": "2", "SCANNER_MAX_TICK_ATR": "0.5", "SCANNER_MAX_EXT_ATR": "3",
+    "SCANNER_MAX_LOSS_STREAK": "3", "SCANNER_LOSS_HALT_SEC": "900",
 }
 
 
@@ -163,19 +172,90 @@ class Scanner:
         self.last: dict[str, dict] = {}
         self._last_report = 0.0
         self._last_entry: dict[str, float] = {}
-        self._seen_positions: dict[str, str] = {}   # symbol -> positionId seen open on the previous tick
+        self._seen_positions: dict[str, dict] = {}  # symbol -> {"pid", "pnl"} last seen open on previous tick
         self._last_close: dict[str, float] = {}     # symbol -> ts when its position was last seen closing
+        self._pending: dict[str, dict] = {}         # symbol -> {"direction", "streak"} for persistence
+        self._loss_streak = 0                       # consecutive losing closes (account-wide, scanner symbols seen)
+        self._halt_until = 0.0                      # auto-entry paused until this ts after a loss streak
 
     async def candles(self, symbol: str, interval: str) -> list[dict]:
-        cs = list(await self.engine.rest.get_kline(symbol=symbol, interval=interval, limit=200, type="LAST_PRICE") or [])
-        try:  # forming candle from the live price, so the signal is not one candle late
-            p = float(await self.engine.last_price(symbol))
-            if cs:
-                prev = float(cs[-1]["close"])
-                cs.append({"open": prev, "high": max(prev, p), "low": min(prev, p), "close": p, "baseVol": 0})
+        # Closed candles only (get_kline returns only closed candles per the official changelog).
+        # A synthetic forming candle from a single live tick used to be appended to EVERY timeframe,
+        # so one 1-second price spike flipped all 5 strategies on all 3 timeframes at the same instant.
+        return list(await self.engine.rest.get_kline(symbol=symbol, interval=interval,
+                                                     limit=200, type="LAST_PRICE") or [])
+
+    def persistence(self, symbol: str, g: dict) -> tuple[bool, str]:
+        """Require the gate to pass on N consecutive scans in the same direction. A momentary spike
+        disappears by the next scan; a durable move is confirmed without any fixed time cooldown."""
+        need = max(1, int(cfg_f("SCANNER_CONFIRM_TICKS")))
+        if need <= 1:
+            return True, ""
+        if not g.get("ok") or not g.get("direction"):
+            self._pending.pop(symbol, None)
+            return False, "; ".join(g.get("reasons") or ["no signal"])
+        p = self._pending.get(symbol)
+        if not p or p.get("direction") != g["direction"]:
+            p = {"direction": g["direction"], "streak": 1}
+            self._pending[symbol] = p
+        else:
+            p["streak"] = int(p.get("streak", 0)) + 1
+        if p["streak"] < need:
+            return False, f"confirming {g['direction']} {p['streak']}/{need} scans (persistence)"
+        return True, ""
+
+    async def entry_quality(self, symbol: str, direction: str, res: dict, price: float) -> tuple[bool, str]:
+        """Reject spikes and low-quality breakouts BEFORE a market order is sent."""
+        try:
+            cs = await self.engine.rest.get_kline(symbol=symbol, interval="1m", limit=30, type="LAST_PRICE")
         except Exception:
-            pass
-        return cs
+            return False, "no 1m candles to judge entry quality"
+        if not cs:
+            return False, "no 1m candles to judge entry quality"
+        long = direction == "LONG"
+        last_c = cs[-1]
+        ref = float(last_c["close"])
+        h, l = [float(x["high"]) for x in cs], [float(x["low"]) for x in cs]
+        c = [float(x["close"]) for x in cs]
+        atr_list = ind.atr(h, l, c)
+        atr = float(atr_list[-1] or 0) or ref * 0.004
+        step = max(0.1, float(cfg_f("SCANNER_MAX_TICK_ATR")))
+        # 1) Instantaneous jump since the last closed candle — a 1-second liquidity spike, not a trend.
+        jump = abs(price - ref)
+        if jump > step * atr:
+            return False, (f"instant jump {jump:.6g} > {step:g} ATR({atr:.6g}) since last 1m close — "
+                           "spike/wick, not a confirmed move")
+        # 2) Rejection wick on the last CLOSED 1m candle, against the trade direction: the other side
+        #    already pushed price back from the extreme within that candle. (A single last-price tick
+        #    cannot show a forming candle's wick — the instantaneous-jump check above covers that.)
+        o_last = float(last_c.get("open") or ref)
+        body_last = abs(ref - o_last)
+        if long:
+            wick = float(last_c["high"]) - max(o_last, ref)
+            if wick > max(body_last, 0.5 * atr):
+                return False, f"upper rejection wick {wick:.6g} on last closed 1m (body {body_last:.6g}) — LONG already rejected here"
+        else:
+            wick = min(o_last, ref) - float(last_c["low"])
+            if wick > max(body_last, 0.5 * atr):
+                return False, f"lower rejection wick {wick:.6g} on last closed 1m (body {body_last:.6g}) — SHORT already rejected here"
+        # 3) Chasing the top/bottom: too far from the 1m EMA20 on a volatile altcoin.
+        e20 = ind.ema(c, 20)[-1]
+        if e20 is not None:
+            ext = (price - e20) if long else (e20 - price)
+            max_ext = max(0.5, float(cfg_f("SCANNER_MAX_EXT_ATR")))
+            if ext > max_ext * atr:
+                return False, f"extended {ext:.6g} > {max_ext:g} ATR from EMA20 — chasing the extreme"
+        # 4) Volume confirmation: a breakout with no volume behind it is a fakeout.
+        vols = [float(x.get("baseVol") or 0) for x in cs]
+        avg = sum(vols[-10:]) / max(len(vols[-10:]), 1)
+        if avg > 0 and max(vols[-3:]) < 0.8 * avg:
+            return False, f"volume dry (recent max below 80% of 10-candle avg {avg:.4g}) — no volume confirmation"
+        # 5) Slowest timeframe must not contradict the trade (closed candles, independent of 1m).
+        tfs = res.get("timeframes") or {}
+        slow = tfs[sorted(tfs, key=_iv_sec)[-1]] if tfs else {}
+        if slow.get("direction") and slow["direction"] != direction:
+            return False, f"slowest timeframe points {slow['direction']}, against {direction}"
+        return True, ""
 
     async def analyse(self, symbol: str) -> dict:
         tfs = {}
@@ -190,19 +270,67 @@ class Scanner:
         self.last[symbol] = res
         return res
 
+    def _record_close(self, net_pnl: float | None) -> bool:
+        """Update the consecutive-loss streak from a closed trade's net PnL. Returns True when this
+        close trips the halt. A scratch (~0) neither extends nor breaks the streak; a win resets it."""
+        if net_pnl is None:
+            return False
+        if net_pnl > 0:
+            self._loss_streak = 0
+            return False
+        if net_pnl == 0:
+            return False
+        self._loss_streak += 1
+        max_streak = int(cfg_f("SCANNER_MAX_LOSS_STREAK"))
+        if max_streak > 0 and self._loss_streak >= max_streak:
+            self._halt_until = time.time() + max(0.0, float(cfg_f("SCANNER_LOSS_HALT_SEC")))
+            return True
+        return False
+
+    async def _close_net_pnl(self, symbol: str, pid: str, last_pnl: float | None) -> float | None:
+        """Net PnL (realized - fee + funding, same formula as performance_report) for a just-closed
+        position. Falls back to the last while-open unrealized snapshot when history has no row yet."""
+        rest = getattr(self.engine, "rest", None)
+        fetch = getattr(rest, "get_history_positions", None)
+        if fetch is not None:
+            try:
+                page = await fetch(symbol=symbol, positionId=pid, limit=5)
+                rows = page.get("positionList", []) if isinstance(page, dict) else (page or [])
+                row = next((r for r in rows if str(r.get("positionId")) == pid), rows[0] if len(rows) == 1 else None)
+                if row is not None:
+                    return (float(row.get("realizedPNL") or 0) - float(row.get("fee") or 0)
+                            + float(row.get("funding") or 0))
+            except Exception:
+                pass
+        return last_pnl
+
     async def _watch_closes(self):
         """Stamp the close time of any position that disappeared since the last tick (per symbol),
-        so enter() can enforce a cooldown instead of instantly re-entering the same churned symbol."""
+        so enter() can enforce a cooldown instead of instantly re-entering the same churned symbol,
+        and feed the consecutive-loss auto-entry halt."""
         try:
             open_now = {}
             for p in await self.engine.positions() or []:
                 if p.get("positionId") and p.get("symbol"):
-                    open_now.setdefault(str(p["symbol"]).upper(), str(p["positionId"]))
+                    try:
+                        pnl = float(p.get("unrealizedPNL") or 0) + float(p.get("realizedPNL") or 0)
+                    except (TypeError, ValueError):
+                        pnl = None
+                    open_now.setdefault(str(p["symbol"]).upper(), {"pid": str(p["positionId"]), "pnl": pnl})
         except Exception:
             return
-        for sym, pid in list(self._seen_positions.items()):
-            if open_now.get(sym) != pid:
+        for sym, seen in list(self._seen_positions.items()):
+            if (open_now.get(sym) or {}).get("pid") != seen["pid"]:
                 self._last_close[sym] = time.time()
+                # A fresh signal must be confirmed again after a close — no fixed time cooldown, so a
+                # genuine durable setup can re-enter immediately, while a wick spike cannot churn.
+                self._pending.pop(sym, None)
+                net = await self._close_net_pnl(sym, seen["pid"], seen.get("pnl"))
+                if self._record_close(net):
+                    halt_min = float(cfg_f("SCANNER_LOSS_HALT_SEC")) / 60
+                    await self.broadcast(
+                        f"🛑 {sym} closed at a loss — {self._loss_streak} consecutive losses. "
+                        f"Scanner auto-entry paused for {halt_min:g} min (SCANNER_LOSS_HALT_SEC), then resumes.")
         self._seen_positions = open_now
 
     async def tick(self) -> list[dict]:
@@ -211,8 +339,11 @@ class Scanner:
         for sym in [s.strip().upper() for s in cfg("SCANNER_SYMBOLS").split(",") if s.strip()]:
             try:
                 res = await self.analyse(sym)
-                if res["gate"]["ok"]:
+                ok, wait = self.persistence(sym, res["gate"])
+                if ok and res["gate"]["ok"]:
                     res["entry"] = await self.enter(sym, res)
+                else:
+                    res["entry"] = {"ok": False, "skipped": wait}
                 out.append(res)
             except Exception as e:
                 log.exception("scanner %s", sym)
@@ -231,11 +362,15 @@ class Scanner:
             return {"ok": False, "skipped": "entry sent less than 30 s ago"}
         cd = cfg_f("SCANNER_COOLDOWN_SEC")
         if cd > 0 and time.time() - self._last_close.get(symbol, 0) < cd:
-            # A just-closed trade (often a breakeven/trailing scratch) must not instantly re-enter on the
-            # same signal — that churn pays fees every round trip and bleeds the balance.
             return {"ok": False, "skipped": f"cooldown after last close on {symbol} ({cd:g}s)"}
+        if time.time() < self._halt_until:
+            return {"ok": False, "skipped": (f"paused after {self._loss_streak} consecutive losses until "
+                                             f"{time.strftime('%H:%M:%S', time.localtime(self._halt_until))} (loss-streak halt)")}
         lev = int(cfg_f("SCANNER_LEVERAGE"))
         price = float(await self.engine.last_price(symbol))
+        ok_q, why_q = await self.entry_quality(symbol, g["direction"], res, price)
+        if not ok_q:
+            return {"ok": False, "skipped": why_q}
         tfs = res["timeframes"]
         mid_tf = tfs[sorted(tfs, key=lambda k: _iv_sec(k))[len(tfs) // 2]] if tfs else {}
         acct = await self.engine.account()

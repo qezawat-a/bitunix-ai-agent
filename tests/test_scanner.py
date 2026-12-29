@@ -2,6 +2,7 @@ import asyncio
 import math
 from decimal import Decimal
 
+from bitunix_agent.engine import indicators as ind
 from bitunix_agent.engine import scanner as sc
 
 
@@ -80,7 +81,15 @@ class _Eng:
         return {"liqPrice": "0.5"}
 
 
+def _legacy_single_tick(monkeypatch):
+    """The original single-tick tests use an artificial monotonic staircase (>5 ATR above EMA20);
+    pin the new confirmation/quality knobs so they keep testing their original behavior."""
+    monkeypatch.setenv("SCANNER_CONFIRM_TICKS", "1")
+    monkeypatch.setenv("SCANNER_MAX_EXT_ATR", "20")
+
+
 def test_tick_enters_when_gate_passes_and_alerts(monkeypatch):
+    _legacy_single_tick(monkeypatch)
     monkeypatch.setenv("SCANNER_MIN_CONF", "40")
     monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
     monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
@@ -99,6 +108,7 @@ def test_tick_enters_when_gate_passes_and_alerts(monkeypatch):
 
 
 def test_tick_small_balance_alerts_instead_of_ordering(monkeypatch):
+    _legacy_single_tick(monkeypatch)
     monkeypatch.setenv("SCANNER_MIN_CONF", "40")
     monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
     monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
@@ -122,6 +132,7 @@ def test_levels_clamp_uses_maintenance_margin_not_just_leverage():
 
 
 def test_tick_margin_pct_of_available_balance(monkeypatch):
+    _legacy_single_tick(monkeypatch)
     monkeypatch.setenv("SCANNER_MIN_CONF", "40")
     monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
     monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
@@ -146,6 +157,7 @@ class _EngGuard(_Eng):
 
 
 def test_post_entry_guard_pulls_stop_inside_real_liquidation(monkeypatch):
+    _legacy_single_tick(monkeypatch)
     monkeypatch.setenv("SCANNER_MIN_CONF", "40")
     monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
     monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
@@ -162,3 +174,109 @@ def test_post_entry_guard_pulls_stop_inside_real_liquidation(monkeypatch):
     assert px * 0.995 < moved < px  # between liquidation and entry
     assert abs(moved - px * 0.996) < 1e-6
     assert any("moved inside" in m for m in msgs)
+
+
+def test_persistence_requires_consecutive_scans_same_direction(monkeypatch):
+    monkeypatch.setenv("SCANNER_CONFIRM_TICKS", "2")
+    s = sc.Scanner(_Eng(200), lambda t: asyncio.sleep(0))
+    ok, why = s.persistence("TESTUSDT", {"ok": True, "direction": "LONG", "reasons": []})
+    assert not ok and "1/2" in why
+    ok, why = s.persistence("TESTUSDT", {"ok": True, "direction": "LONG", "reasons": []})
+    assert ok and why == ""
+    # direction flip resets the streak
+    ok, _ = s.persistence("TESTUSDT", {"ok": True, "direction": "SHORT", "reasons": []})
+    assert not ok
+    ok, _ = s.persistence("TESTUSDT", {"ok": False, "direction": None, "reasons": ["no signal"]})
+    assert not ok and "TESTUSDT" not in s._pending
+
+
+def test_entry_quality_rejects_instant_spike_and_allows_calm_price(monkeypatch):
+    monkeypatch.setenv("SCANNER_MAX_TICK_ATR", "0.5")
+    monkeypatch.setenv("SCANNER_MAX_EXT_ATR", "20")
+    eng = _Eng(200)
+    cs = _candles(slope=0.0002)
+
+    class _Same(_Rest):
+        async def get_kline(self, **kw):
+            return cs
+    eng.rest = _Same()
+    s = sc.Scanner(eng, lambda t: asyncio.sleep(0))
+    last = cs[-1]["close"]
+    res = {"timeframes": {"15m": {"direction": "LONG"}}}
+    ok, why = asyncio.run(s.entry_quality("TESTUSDT", "LONG", res, last))
+    assert ok, why
+    # a 1-second jump of 1.5 ATR is rejected (the wick-spike case)
+    atr = ind.atr([x["high"] for x in cs], [x["low"] for x in cs], [x["close"] for x in cs])[-1]
+    ok, why = asyncio.run(s.entry_quality("TESTUSDT", "LONG", res, last + 1.5 * atr))
+    assert not ok and "instant jump" in why, why
+
+
+def test_entry_quality_rejects_wrong_way_slow_timeframe_and_dry_volume(monkeypatch):
+    monkeypatch.setenv("SCANNER_MAX_EXT_ATR", "20")
+    eng = _Eng(200)
+    cs = _candles(slope=0.0002)
+
+    class _Same(_Rest):
+        async def get_kline(self, **kw):
+            return cs
+    eng.rest = _Same()
+    s = sc.Scanner(eng, lambda t: asyncio.sleep(0))
+    last = cs[-1]["close"]
+    ok, why = asyncio.run(s.entry_quality("TESTUSDT", "LONG", {"timeframes": {"15m": {"direction": "SHORT"}}}, last))
+    assert not ok and "slowest timeframe" in why, why
+
+    class _NoVol(_Rest):
+        async def get_kline(self, **kw):
+            return [{**c, "baseVol": 0} for c in _candles(slope=0.0002)]
+    eng.rest = _NoVol()
+    ok, why = asyncio.run(s.entry_quality("TESTUSDT", "LONG", {"timeframes": {"15m": {"direction": "LONG"}}}, last))
+    assert ok  # no volume data at all -> don't block (avg == 0)
+    class _Thin(_Rest):
+        async def get_kline(self, **kw):
+            cs2 = _candles(slope=0.0002)
+            for c in cs2[:-3]:
+                c["baseVol"] = 100
+            for c in cs2[-3:]:
+                c["baseVol"] = 10
+            return cs2
+    eng.rest = _Thin()
+    ok, why = asyncio.run(s.entry_quality("TESTUSDT", "LONG", {"timeframes": {"15m": {"direction": "LONG"}}}, last))
+    assert not ok and "volume dry" in why, why
+
+
+def test_loss_streak_halts_auto_entry_and_win_resets(monkeypatch):
+    import time as _t
+    monkeypatch.setenv("SCANNER_MAX_LOSS_STREAK", "2")
+    monkeypatch.setenv("SCANNER_LOSS_HALT_SEC", "900")
+    monkeypatch.setenv("SCANNER_COOLDOWN_SEC", "0")
+    s = sc.Scanner(_Eng(200), lambda t: asyncio.sleep(0))
+    assert not s._record_close(-0.5) and s._loss_streak == 1
+    assert not s._record_close(0) and s._loss_streak == 1       # scratch: unchanged
+    assert not s._record_close(None) and s._loss_streak == 1    # unknown: unchanged
+    assert s._record_close(-0.5) and s._halt_until > _t.time()  # second loss trips the halt
+    res = {"gate": {"ok": True, "direction": "LONG", "confidence": 90}, "timeframes": {}}
+    out = asyncio.run(s.enter("TESTUSDT", res))
+    assert not out["ok"] and "loss-streak halt" in out["skipped"], out
+    assert not s._record_close(1.0) and s._loss_streak == 0     # a win resets the streak
+
+
+def test_watch_closes_counts_loss_from_last_open_snapshot(monkeypatch):
+    monkeypatch.setenv("SCANNER_MAX_LOSS_STREAK", "3")
+    monkeypatch.setenv("SCANNER_LOSS_HALT_SEC", "900")
+
+    class _Flap(_Eng):
+        def __init__(self):
+            super().__init__(200)
+            self.open = [{"positionId": "p1", "symbol": "TESTUSDT", "unrealizedPNL": "-2", "realizedPNL": "0"}]
+
+        async def positions(self, s=None):
+            return list(self.open)
+    # _Rest has no get_history_positions -> the while-open snapshot is the fallback PnL source
+    eng = _Flap()
+    s = sc.Scanner(eng, lambda t: asyncio.sleep(0))
+    asyncio.run(s._watch_closes())          # position seen open
+    eng.open = []
+    asyncio.run(s._watch_closes())          # position gone -> counted as a losing close
+    assert s._loss_streak == 1 and "TESTUSDT" in s._last_close
+    asyncio.run(s._watch_closes())          # no double counting on later ticks
+    assert s._loss_streak == 1
