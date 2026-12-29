@@ -41,6 +41,7 @@ ENDPOINTS = {
     "account__change_position_mode": ("change_position_mode", False),
     "account__get_trading_settings": ("get_trading_settings", False),
     "account__get_single_account": ("get_single_account", False),
+    "account__get_position_mode": ("get_position_mode", False),
     # ---------------- Market (public)
     "market__get_kline": ("get_kline", True),
     "market__get_funding_rate": ("get_funding_rate", True),
@@ -136,6 +137,13 @@ OVERRIDES: dict[str, dict] = {
         "notes": ["Isolated margin mode only. amount > 0 adds margin, amount < 0 removes margin."],
     },
     "change_margin_mode": {"enums": {"marginMode": MARGIN_MODE}, "notes": ["Fails while the user has an open position or order on the symbol (error 20006)."]},
+    "change_leverage": {
+        "enums": {"side": POSITION_SIDE},
+        "extra_params": [
+            {"name": "side", "type": "string", "doc_required": False, "description": "Position side LONG/SHORT (hedge mode). Not in the official table; get_trading_settings exposes longLeverage/shortLeverage separately and the official app sets them per side. Sent only when given."},
+        ],
+        "notes": ["Hedge mode: leverage is per side (longLeverage/shortLeverage in get_trading_settings); the legacy leverage field is the one-way value. Setting both sides keeps Long/Short in sync."],
+    },
     "change_position_mode": {"enums": {"positionMode": POSITION_MODE}, "notes": ["Fails while any position or order exists (error 20009 / 200014)."]},
     "get_trading_settings": {"rules": [{"rule": "max_csv", "field": "symbols", "value": 50}]},
     "get_order_detail": {"rules": [{"rule": "one_of", "fields": ["orderId", "clientId"]}]},
@@ -232,6 +240,8 @@ def build():
             name, typ, required, *desc = row + [""] * (4 - len(row))
             nested = name.startswith(">")
             name = name.lstrip(">").strip()
+            if name in ("None", "-", "--", "N/A"):
+                continue  # placeholder row on parameter-less pages (e.g. get_position_mode)
             p = {"name": name, "type": TYPE_MAP.get(typ.strip(), typ.strip()),
                  "doc_required": required.strip().lower() == "true", "description": " ".join(desc).strip()}
             reparent = ov.get("reparent", {}).get(name)

@@ -2,7 +2,7 @@
 
 Generated from the official docs by `tools/gen_parameters_md.py`. Every row is enforced by `tests/test_spec_vs_docs.py`.
 
-REST endpoints: **35** · WebSocket channels: **10** · error codes: **79**
+REST endpoints: **36** · WebSocket channels: **10** · error codes: **79**
 
 ## TP_SL
 
@@ -172,9 +172,11 @@ Rules: `{'rule': 'one_of', 'fields': ['side', 'positionId']}`
 | `marginCoin` | string | yes |  | Margin coin |
 | `symbol` | string | yes |  | Trading pair |
 | `leverage` | int | yes |  | Leverage |
+| `side` | string | no | LONG, SHORT | Position side LONG/SHORT (hedge mode). Not in the official table; get_trading_settings exposes longLeverage/shortLeverage separately and the official app sets t |
 
 Response: `marginCoin`, `symbol`, `leverage`
 
+> Hedge mode: leverage is per side (longLeverage/shortLeverage in get_trading_settings); the legacy leverage field is the one-way value. Setting both sides keeps Long/Short in sync.
 
 ### `change_margin_mode` — POST `/api/v1/futures/account/change_margin_mode`
 10 req/s per uid · signed · tool `api_change_margin_mode` · [docs](https://www.bitunix.com/api-docs/futures/account/change_margin_mode.html)
@@ -220,6 +222,12 @@ Response: `code`, `msg`, `data`, `>symbol`, `>marginCoin`, `>marginMode`, `>leve
 | `marginCoin` | string | yes |  | Margin coin |
 
 Response: `marginCoin`, `available`, `frozen`, `margin`, `transfer`, `positionMode`, `crossUnrealizedPNL`, `isolationUnrealizedPNL`, `bonus`
+
+
+### `get_position_mode` — GET `/api/v1/futures/account/position_mode`
+20 req/s per uid · signed · tool `api_get_position_mode` · [docs](https://www.bitunix.com/api-docs/futures/account/get_position_mode.html)
+
+Response: `code`, `msg`, `data`, `data.positionMode`
 
 
 ## MARKET

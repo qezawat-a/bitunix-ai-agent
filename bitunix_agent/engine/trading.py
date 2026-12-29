@@ -90,7 +90,15 @@ class TradingEngine:
         return acct
 
     async def position_mode(self) -> str:
-        """The account's position mode (ONE_WAY|HEDGE), refreshed from the account each call."""
+        """The account's position mode (ONE_WAY|HEDGE), refreshed each call: the dedicated
+        GET /account/position_mode endpoint first (official docs), get_single_account as fallback."""
+        try:
+            pm = str(((await self.rest.get_position_mode()) or {}).get("positionMode") or "").strip().upper()
+            if pm in ("ONE_WAY", "HEDGE"):
+                self.rest.position_mode = pm
+                return pm
+        except Exception:
+            pass
         try:
             await self.account()
         except Exception:
@@ -287,7 +295,31 @@ class TradingEngine:
             lev = max(rules.min_leverage, min(int(leverage), rules.max_leverage))
             if lev != int(leverage):
                 done["leverage_clamped"] = f"{leverage}x outside {rules.min_leverage}..{rules.max_leverage}x; using {lev}x"
-            if int(cur.get("leverage") or 0) != lev:
+            # Hedge mode keeps LONG and SHORT leverage separately (longLeverage/shortLeverage in
+            # get_trading_settings); the legacy single-leverage call only moves one side and silently
+            # desyncs Long/Short (e.g. LONG 12x / SHORT 25x after the app had them synced). Set each side
+            # that differs, so both end up at lev together; fall back to the legacy call if the exchange
+            # rejects the per-side form.
+            sides: dict[str, Any] = {}
+            try:
+                rows = await self.rest.get_trading_settings(symbols=symbol) or []
+                row = next((r for r in rows if str(r.get("symbol")) == symbol), rows[0] if rows else {})
+                sides = {"LONG": row.get("longLeverage"), "SHORT": row.get("shortLeverage")}
+            except Exception:
+                sides = {}
+            if getattr(self.rest, "position_mode", "HEDGE") != "ONE_WAY" and any(v is not None for v in sides.values()):
+                todo = [s for s, v in sides.items() if int(v or 0) != lev]
+                if todo:
+                    try:
+                        done["leverage"] = {s: await self.rest.change_leverage(
+                            marginCoin=self.s.margin_coin, symbol=symbol, leverage=lev, side=s) for s in todo}
+                        done["leverage_synced_sides"] = todo
+                    except BitunixAPIError:
+                        done["leverage"] = await self.rest.change_leverage(
+                            marginCoin=self.s.margin_coin, symbol=symbol, leverage=lev)
+                        done["leverage_sync_note"] = ("per-side leverage setting rejected by the exchange; "
+                                                     "legacy single call used, Long/Short may differ")
+            elif int(cur.get("leverage") or 0) != lev:
                 done["leverage"] = await self.rest.change_leverage(marginCoin=self.s.margin_coin, symbol=symbol, leverage=lev)
         done["current"] = cur
         return done
@@ -624,31 +656,51 @@ class TradingEngine:
             if isinstance(res, dict) and res.get("dry_run"):
                 return {"ok": True, "method": method, "result": res}
 
-            def _eq(a, b):
+            # Verify only the side(s) this call actually set (breakeven/trailing set slPrice only — the carried
+            # tpPrice is incidental), allow one tick / 0.1% rounding slack (the exchange may store the trigger
+            # on its own tick), and poll a few seconds: the pending list propagates slower than the 200.
+            wanted = {}
+            if tp is not None:
+                wanted["tpPrice"] = sent.get("tpPrice", tp)
+            if sl is not None:
+                wanted["slPrice"] = sent.get("slPrice", sl)
+
+            def _close(a, b):
                 try:
-                    return D(str(a)) == D(str(b))
+                    diff = abs(D(str(a)) - D(str(b)))
+                    return diff <= max(rules.price_step, D(str(b)) * Decimal("0.001"))
                 except Exception:
                     return False
 
-            applied = False
-            for attempt in range(4):
-                rows = await self.rest.get_pending_tpsl_orders(symbol=symbol, positionId=pid) or []
-                for o in rows:
-                    checks = []
-                    if "tpPrice" in sent:
-                        checks.append(_eq(o.get("tpPrice"), sent["tpPrice"]))
-                    if "slPrice" in sent:
-                        checks.append(_eq(o.get("slPrice"), sent["slPrice"]))
-                    if checks and all(checks):
-                        applied = True
-                        break
-                if applied or attempt == 3:
+            def _matches(o):
+                return all(_close(o.get(k), v) for k, v in wanted.items())
+
+            applied, last_seen = False, []
+
+            def _for_this_pos(o):
+                return o.get("positionId") is None or str(o.get("positionId")) == str(pid)
+
+            for attempt in range(8):
+                # WS first: the docs say to confirm TP/SL changes on the tpsl WebSocket channel — it is the
+                # real-time push, while the REST pending list propagates with lag. REST is only the fallback
+                # for when the private WS is disconnected or has not pushed the update yet.
+                ws_rows = ([o for o in self.ws.tpsl.values() if _for_this_pos(o)]
+                           if getattr(self, "ws", None) is not None else [])
+                if any(_matches(o) for o in ws_rows):
+                    applied = True
                     break
-                await asyncio.sleep(0.5)
+                rows = await self.rest.get_pending_tpsl_orders(symbol=symbol, positionId=pid) or []
+                last_seen = [(o.get("tpPrice"), o.get("slPrice")) for o in rows[:3]]
+                if any(_matches(o) for o in rows if _for_this_pos(o)):
+                    applied = True
+                    break
+                if attempt < 7:
+                    await asyncio.sleep(0.75)
             if not applied:
                 return {"ok": False, "stage": "verify", "method": method,
-                        "problems": [f"exchange accepted {method} but pending TP/SL does not show the sent "
-                                     "tpPrice/slPrice — stop NOT actually moved/placed yet"],
+                        "problems": [f"exchange accepted {method} but pending TP/SL does not show the set "
+                                     f"price(s) {wanted} (pending now shows tp/sl: {last_seen}) — "
+                                     "stop NOT actually moved/placed yet"],
                         "request": sent, "result": res}
             return {"ok": True, "method": method, "verified": True, "result": res}
         q = D(qty) if qty is not None else D(pos["qty"]) * D(percent if percent is not None else 100) / 100

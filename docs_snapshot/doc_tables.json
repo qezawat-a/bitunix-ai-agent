@@ -5378,5 +5378,60 @@
     ]
    }
   ]
+ },
+ "account__get_position_mode": {
+  "file": "account__get_position_mode",
+  "rate": "20 req/sec/uid",
+  "method": "GET",
+  "path": "/api/v1/futures/account/position_mode",
+  "tables": [
+   {
+    "before": "ge).HTTP Request \u200bGET /api/v1/futures/account/position_modeRequest Parameters \u200b ",
+    "header": [
+     "Parameter",
+     "Type",
+     "Required",
+     "Description"
+    ],
+    "rows": [
+     [
+      "None",
+      "-",
+      "-",
+      "No query parameters"
+     ]
+    ]
+   },
+   {
+    "before": " \"language:en-US\" \\    -H \"Content-Type: application/json\"Response Parameters \u200b ",
+    "header": [
+     "Parameter",
+     "Type",
+     "Description"
+    ],
+    "rows": [
+     [
+      "code",
+      "integer",
+      "Response code. 0 means success"
+     ],
+     [
+      "msg",
+      "string",
+      "Response message"
+     ],
+     [
+      "data",
+      "object",
+      "Response data object"
+     ],
+     [
+      "data.positionMode",
+      "string",
+      "Position mode ONE_WAY: one-way position mode HEDGE: hedge (dual-side) position mode"
+     ]
+    ]
+   }
+  ]
  }
 }

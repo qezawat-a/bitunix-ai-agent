@@ -158,7 +158,7 @@ class GeneratedEndpoints:
         params = {'symbol': symbol, 'marginCoin': marginCoin, 'amount': amount, 'side': side, 'positionId': positionId}
         return await self.call('adjust_position_margin', {k: v for k, v in params.items() if v is not None})
 
-    async def change_leverage(self, *, marginCoin: Num | str, symbol: Num | str, leverage: int) -> Any:
+    async def change_leverage(self, *, marginCoin: Num | str, symbol: Num | str, leverage: int, side: Optional[Num | str] = None) -> Any:
         """POST /api/v1/futures/account/change_leverage  (rate limit 10/s per uid)
         Docs: https://www.bitunix.com/api-docs/futures/account/change_leverage.html
         
@@ -166,8 +166,10 @@ class GeneratedEndpoints:
             marginCoin (string, required): Margin coin
             symbol (string, required): Trading pair
             leverage (int, required): Leverage
+            side (string, optional) one of ['LONG', 'SHORT']: Position side LONG/SHORT (hedge mode). Not in the official table; get_trading_settings exposes longLeverage/shortLeverage separately and the official app sets them per side. Sent only when given.
+        Note: Hedge mode: leverage is per side (longLeverage/shortLeverage in get_trading_settings); the legacy leverage field is the one-way value. Setting both sides keeps Long/Short in sync.
         """
-        params = {'marginCoin': marginCoin, 'symbol': symbol, 'leverage': leverage}
+        params = {'marginCoin': marginCoin, 'symbol': symbol, 'leverage': leverage, 'side': side}
         return await self.call('change_leverage', {k: v for k, v in params.items() if v is not None})
 
     async def change_margin_mode(self, *, marginMode: Num | str, symbol: Num | str, marginCoin: Num | str) -> Any:
@@ -213,6 +215,13 @@ class GeneratedEndpoints:
         """
         params = {'marginCoin': marginCoin}
         return await self.call('get_single_account', {k: v for k, v in params.items() if v is not None})
+
+    async def get_position_mode(self) -> Any:
+        """GET /api/v1/futures/account/position_mode  (rate limit 20/s per uid)
+        Docs: https://www.bitunix.com/api-docs/futures/account/get_position_mode.html
+        
+        """
+        return await self.call('get_position_mode', {})
 
     async def get_kline(self, *, symbol: Num | str, interval: Num | str, endTime: Optional[int] = None, limit: Optional[int] = None, type: Optional[Num | str] = None) -> Any:
         """GET /api/v1/futures/market/kline  (rate limit 10/s per ip)

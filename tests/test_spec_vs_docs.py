@@ -42,7 +42,7 @@ REST_STEMS = [u.split("/futures/")[1].replace(".html", "").replace("/", "__") fo
 def test_all_rest_doc_pages_are_covered():
     urls = {v["doc_url"] for v in SPEC.values()}
     rest_urls = [u for u in URLS if any(x in u for x in ("/tp_sl/", "/account/", "/market/", "/position/", "/trade/"))]
-    assert len(rest_urls) == 35
+    assert len(rest_urls) == 36
     assert set(rest_urls) == urls
 
 
@@ -59,6 +59,8 @@ def test_endpoint_matches_doc(stem):
     if req_tbl:
         for row in req_tbl[1:]:
             name = row[0].lstrip(">").strip()
+            if name in ("None", "-", "--", "N/A"):
+                continue  # placeholder row on parameter-less pages (e.g. get_position_mode)
             assert name in names, f"{stem}: request param {name} missing from code"
             doc_req = row[2].strip().lower() == "true"
             assert names[name]["doc_required"] == doc_req, f"{stem}.{name} required flag differs"

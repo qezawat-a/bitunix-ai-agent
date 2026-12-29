@@ -61,8 +61,9 @@ def _bitunix_proxy() -> str | None:
 
 
 def _api_port() -> int:
-    """API_PORT, else PORT (Railway/Render/Heroku set it), else 8080."""
-    for name in ("API_PORT", "PORT"):
+    """API_PORT, else PORT (Railway/Render/Heroku set it), else SERVER_PORT
+    (Pterodactyl/Skyport eggs inject the allocation port under this name), else 8080."""
+    for name in ("API_PORT", "PORT", "SERVER_PORT"):
         v = (os.getenv(name) or "").split("#")[0].strip()
         if v.isdigit():
             return int(v)

@@ -47,4 +47,4 @@ https://www.bitunix.com/api-docs/futures/websocket/public/Tickers%20Channel.html
 https://www.bitunix.com/api-docs/futures/websocket/public/Ticker%20Channel.html
 https://www.bitunix.com/api-docs/futures/websocket/public/MarketPrice%20Channel.html
 https://www.bitunix.com/api-docs/futures/websocket/public/kline%20channel.html
-https://www.bitunix.com/api-docs/futures/websocket/public/Trade%20Channel.html
+https://www.bitunix.com/api-docs/futures/websocket/public/Trade%20Channel.html https://www.bitunix.com/api-docs/futures/account/get_position_mode.html
