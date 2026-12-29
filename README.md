@@ -36,6 +36,12 @@ Docker: `docker compose up -d --build`
 
 **Start with `DRY_RUN=true`.** Every order is validated and built exactly as it would be sent, but nothing reaches Bitunix. Say "turn dry run off" (or set `DRY_RUN=false`) when you are happy.
 
+### Deploy from GitHub Actions
+
+`.github/workflows/deploy.yml` deploys `main` to a self-hosted Ubuntu runner labeled `deploy`. GitHub-hosted runners are temporary and cannot keep the agent running. Install Docker Engine and the Docker Compose plugin on the Ubuntu host, register a self-hosted runner for this repository with the `deploy` label, and set the repository Actions variable `DEPLOY_DIR` to a dedicated directory writable by that runner (for example, `/opt/bitunix-ai-agent`). Create the directory and `$DEPLOY_DIR/.env` on the host before the first deployment; the workflow preserves this ignored file and the `data/` directory, while replacing tracked files with the latest `main` revision. Pushes to `main` and manual runs from `main` deploy and check `/health`.
+
+Keep `DRY_RUN=true` until you have verified the setup. Treat the runner and its host as production infrastructure, since the deployed agent can access credentials in `.env` and the API exposed on port 8080.
+
 ## What you can say
 
 - `long BTC with 100 USDT margin at 20x, SL 58500, TP 63000`
