@@ -24,7 +24,7 @@ Votes use CLOSED candles only: appending the same live tick to every timeframe m
 just one data point echoed 15 times, so a 1-second spike opened a market order at its peak.
 Then it opens a MARKET order right away (no waiting for the user) with SCANNER_MARGIN_USDT margin (capped by the
 available balance, raised to the exchange minimum when that fits), SCANNER_LEVERAGE, SCANNER_MARGIN_MODE, and TP/SL
-from the signal: SL behind the nearest swing (min 1.2 ATR, max 3 ATR, always inside the liquidation distance),
+from the signal: SL behind the nearest swing (min 2 ATR, max 3 ATR, always inside the liquidation distance),
 TP = SL distance x R:R, where R:R grows from 1.5 to 3 with the signal's strength. TP/SL trigger SCANNER_TPSL_TRIGGER.
 The risk guard is never bypassed: when it blocks, the alert says why.
 Breakeven / trailing are done by the monitor's guard (AUTO_GUARD_BE_ROI / AUTO_GUARD_TRAIL_ROI).
@@ -45,7 +45,7 @@ DEFAULTS = {
     "SCANNER_LEVERAGE": "40", "SCANNER_MARGIN_MODE": "CROSS", "SCANNER_MARGIN_USDT": "90", "SCANNER_MARGIN_PCT": "0",
     "SCANNER_SCAN_SEC": "15", "SCANNER_REPORT_SEC": "60", "SCANNER_MAX_POSITIONS": "1",
     "SCANNER_TPSL_TRIGGER": "LAST_PRICE", "SCANNER_COOLDOWN_SEC": "0",
-    "SCANNER_CONFIRM_TICKS": "2", "SCANNER_MAX_TICK_ATR": "0.5", "SCANNER_MAX_EXT_ATR": "3",
+    "SCANNER_CONFIRM_TICKS": "2", "SCANNER_MAX_TICK_ATR": "0.5", "SCANNER_MAX_EXT_ATR": "1.5",
     "SCANNER_MAX_LOSS_STREAK": "3", "SCANNER_LOSS_HALT_SEC": "900",
 }
 
@@ -150,8 +150,8 @@ def levels(direction: str, price: float, tf: dict, confidence: float, min_conf: 
     a = float(tf.get("atr") or 0) or price * 0.004
     long = direction == "LONG"
     swings = [x for x in (tf.get("swing_lows") if long else tf.get("swing_highs")) or [] if (x < price if long else x > price)]
-    struct = (abs(price - (max(swings) if long else min(swings))) + 0.2 * a) if swings else 1.5 * a
-    sl_dist = min(max(struct, 1.2 * a), 3 * a)
+    struct = (abs(price - (max(swings) if long else min(swings))) + 0.2 * a) if swings else 2.0 * a
+    sl_dist = min(max(struct, 2.0 * a), 3 * a)
     # Isolated liquidation distance is price*(1/leverage - maintenance margin), NOT price/leverage:
     # ignoring mmr puts the stop beyond liquidation on high-mmr pairs (e.g. -3.2% stop vs -2.47% liq at 25x).
     liq_dist = price * max(1.0 / max(leverage, 1.0) - float(mmr or 0), 0.0)
@@ -431,6 +431,22 @@ class Scanner:
             liq = p and (p.get("liqPrice") or p.get("liquidationPrice"))
         except Exception:
             pass
+        # VERIFY the stop actually exists on the exchange. Entry-attached TP/SL usually lands, but
+        # "usually" is how a position ends up naked. If there is no stop, place it now; if it still
+        # cannot be placed, close the position — never leave a scanner trade without a stop.
+        if p and p.get("positionId") and getattr(self.engine, "current_stop", None) is not None:
+            try:
+                cur = await self.engine.current_stop(symbol, p["positionId"], g["direction"] == "LONG")
+                if cur is None:
+                    await self.engine.set_tpsl(symbol=symbol, side=g["direction"], position_id=p["positionId"],
+                                               stop_loss=round(lv["stop_loss"], 8), sl_stop_type=trig)
+                    cur = await self.engine.current_stop(symbol, p["positionId"], g["direction"] == "LONG")
+                if cur is None:
+                    await self.broadcast(f"🚨 {symbol} opened WITHOUT a stop-loss on the exchange — closing it now.")
+                    await self.engine.close_position(symbol=symbol, position_id=p["positionId"])
+                    return {"ok": False, "skipped": "no stop-loss could be verified on exchange; position closed"}
+            except Exception:
+                log.exception("stop verify %s", symbol)
         # HARD GUARD: the real liquidation price wins over the estimate (fees/funding move it closer).
         # If the placed SL sits at/behind it, pull the SL inside (80% of the entry->liq distance).
         if liq and p:

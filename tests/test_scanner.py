@@ -307,3 +307,37 @@ def test_scanner_clamps_leverage_and_reserves_fee_from_margin(monkeypatch):
     assert eng.orders, "expected order"
     assert eng.orders[0]["leverage"] == 25          # clamped from 40 before sizing
     assert eng.orders[0]["margin_usdt"] == pytest.approx(9.6, rel=1e-3)  # 96% avail, fee leaves headroom
+
+
+def test_scanner_places_missing_stop_or_closes_position(monkeypatch):
+    _legacy_single_tick(monkeypatch)
+    monkeypatch.setenv("SCANNER_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
+
+    class _EngNoStop(_Eng):
+        def __init__(self):
+            super().__init__(200)
+            self.stop = None
+            self.closed = []
+            self.tpsl_calls = []
+
+        async def find_position(self, *a, **k):
+            return {"positionId": "p1", "liqPrice": "0.1", "avgOpenPrice": "1.5"}
+
+        async def current_stop(self, symbol, pid, long=None):
+            return self.stop
+
+        async def set_tpsl(self, **kw):
+            self.tpsl_calls.append(kw)
+            return {"ok": True}
+
+        async def close_position(self, **kw):
+            self.closed.append(kw)
+            return {"ok": True}
+
+    eng = _EngNoStop()
+    out = asyncio.run(sc.Scanner(eng, lambda t: asyncio.sleep(0)).tick())
+    assert eng.tpsl_calls and eng.tpsl_calls[0]["stop_loss"]         # missing stop was placed
+    assert eng.closed and eng.closed[0]["position_id"] == "p1"     # still unverifiable -> closed, never naked
+    assert "no stop-loss" in out[0]["entry"]["skipped"]
