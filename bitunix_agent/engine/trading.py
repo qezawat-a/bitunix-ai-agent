@@ -267,7 +267,12 @@ class TradingEngine:
         elif margin_usdt is not None:
             if not leverage:
                 raise ValueError("margin_usdt needs leverage")
-            q, how = D(margin_usdt) * leverage / price, f"margin {margin_usdt} USDT x {leverage}"
+            # Size with the leverage the exchange will actually allow: requested 40x on a 25x-max
+            # symbol used to size 40x notional, which needs 1.6x the margin -> 20003 Insufficient balance.
+            lev_eff = max(rules.min_leverage, min(int(leverage), rules.max_leverage))
+            q = D(margin_usdt) * lev_eff / price
+            how = f"margin {margin_usdt} USDT x {lev_eff}" + (
+                f" (requested {leverage}x clamped to maxLeverage {rules.max_leverage})" if lev_eff != int(leverage) else "")
         elif (risk_usdt is not None or risk_pct is not None) and stop_loss is not None:
             r = D(risk_usdt) if risk_usdt is not None else D((await self.account()).get("available", 0)) * D(risk_pct) / 100
             dist = abs(price - D(stop_loss))
@@ -365,8 +370,13 @@ class TradingEngine:
         if order_type == "LIMIT":
             price = rules.round_price(price)
             ref = price
+        # Effective leverage for sizing/risk must already be clamped to this symbol's maxLeverage.
+        req_lev = int(leverage) if leverage else None
+        eff_lev = max(rules.min_leverage, min(req_lev, rules.max_leverage)) if req_lev is not None else None
         q, how = await self.compute_qty(symbol, price=ref, qty=qty, notional_usdt=notional_usdt, margin_usdt=margin_usdt,
-                                        leverage=leverage, risk_usdt=risk_usdt, risk_pct=risk_pct, stop_loss=stop_loss)
+                                        leverage=eff_lev, risk_usdt=risk_usdt, risk_pct=risk_pct, stop_loss=stop_loss)
+        if req_lev is not None and eff_lev != req_lev and "clamped" not in how:
+            how += f" (requested {req_lev}x clamped to maxLeverage {rules.max_leverage})"
         tp = rules.round_price(take_profit) if take_profit is not None else None
         sl = rules.round_price(stop_loss) if stop_loss is not None else None
         # An entry-attached stop must trigger before liquidation. That check existed for stops set
@@ -397,7 +407,13 @@ class TradingEngine:
         if problems:
             return {"ok": False, "stage": "preflight", "problems": problems, "mark_price": str(mark), "qty": fmt_decimal(q), "sizing": how,
                     "hint": "Adjust the listed values (or ask me to) and resend."}
-        lev = leverage or int((await self.rest.get_leverage_margin_mode(symbol=symbol, marginCoin=self.s.margin_coin)).get("leverage") or rules.default_leverage)
+        if eff_lev is not None:
+            lev = eff_lev
+        else:
+            try:
+                lev = int((await self.rest.get_leverage_margin_mode(symbol=symbol, marginCoin=self.s.margin_coin)).get("leverage") or rules.default_leverage)
+            except Exception:
+                lev = rules.default_leverage
         equity = None
         try:
             acct = await self.account()

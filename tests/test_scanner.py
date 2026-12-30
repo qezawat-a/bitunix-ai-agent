@@ -2,6 +2,8 @@ import asyncio
 import math
 from decimal import Decimal
 
+import pytest
+
 from bitunix_agent.engine import indicators as ind
 from bitunix_agent.engine import scanner as sc
 
@@ -280,3 +282,28 @@ def test_watch_closes_counts_loss_from_last_open_snapshot(monkeypatch):
     assert s._loss_streak == 1 and "TESTUSDT" in s._last_close
     asyncio.run(s._watch_closes())          # no double counting on later ticks
     assert s._loss_streak == 1
+
+
+def test_scanner_clamps_leverage_and_reserves_fee_from_margin(monkeypatch):
+    _legacy_single_tick(monkeypatch)
+    monkeypatch.setenv("SCANNER_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_TF_MIN_CONF", "40")
+    monkeypatch.setenv("SCANNER_SYMBOLS", "TESTUSDT")
+    monkeypatch.setenv("SCANNER_LEVERAGE", "40")
+    monkeypatch.setenv("SCANNER_MARGIN_PCT", "96")
+
+    class _R:
+        min_trade_volume = Decimal("1")
+        min_leverage = 1
+        max_leverage = 25
+
+    class _S:
+        async def get(self, s):
+            return _R()
+
+    eng = _Eng(avail=10)
+    eng.symbols = _S()
+    asyncio.run(sc.Scanner(eng, lambda t: asyncio.sleep(0)).tick())
+    assert eng.orders, "expected order"
+    assert eng.orders[0]["leverage"] == 25          # clamped from 40 before sizing
+    assert eng.orders[0]["margin_usdt"] == pytest.approx(9.6, rel=1e-3)  # 96% avail, fee leaves headroom

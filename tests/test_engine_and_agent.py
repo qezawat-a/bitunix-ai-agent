@@ -170,3 +170,22 @@ def test_ws_dispatch_official_samples():
     assert ws.prices["BTCUSDT"]["mp"] == "10000"
     assert ws.book_snapshot("BTCUSDT")["bids"] == [("99", "2")]
     assert ws.tpsl["t"]["meaning"] == "TP/SL order became effective" and "p" in ws.positions
+
+
+@pytest.mark.asyncio
+async def test_open_position_clamps_leverage_before_sizing():
+    from dataclasses import replace
+    from bitunix_agent.exchange.symbols import SymbolRules
+    from tests.fake_exchange import PAIR
+    fx, rest, eng = make()
+    rules = replace(SymbolRules.from_api(PAIR), max_leverage=25)
+
+    async def fake_get(symbol):
+        return rules
+    eng.symbols.get = fake_get
+    r = await eng.open_position(symbol="BTCUSDT", side="long", margin_usdt=100, leverage=40)
+    assert r["ok"], r
+    assert r["leverage"] == 25 and "clamped to maxLeverage 25" in r["sizing"]
+    # 100 * 25 / 60000 = 0.04166 -> rounded down to basePrecision 4 = 0.0416
+    assert posts(fx, "/place_order")[0]["qty"] == "0.0416"
+    assert posts(fx, "/change_leverage")[0]["leverage"] == 25

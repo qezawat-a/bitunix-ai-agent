@@ -366,7 +366,7 @@ class Scanner:
         if time.time() < self._halt_until:
             return {"ok": False, "skipped": (f"paused after {self._loss_streak} consecutive losses until "
                                              f"{time.strftime('%H:%M:%S', time.localtime(self._halt_until))} (loss-streak halt)")}
-        lev = int(cfg_f("SCANNER_LEVERAGE"))
+        lev_req = int(cfg_f("SCANNER_LEVERAGE"))
         price = float(await self.engine.last_price(symbol))
         ok_q, why_q = await self.entry_quality(symbol, g["direction"], res, price)
         if not ok_q:
@@ -374,20 +374,29 @@ class Scanner:
         tfs = res["timeframes"]
         mid_tf = tfs[sorted(tfs, key=lambda k: _iv_sec(k))[len(tfs) // 2]] if tfs else {}
         acct = await self.engine.account()
-        avail = float(acct.get("available") or 0)
+        avail = max(0.0, float(acct.get("available") or 0))
+        rules = await self.engine.symbols.get(symbol)
+        min_lev = int(getattr(rules, "min_leverage", 1) or 1)
+        max_lev = int(getattr(rules, "max_leverage", lev_req) or lev_req)
+        lev = max(min_lev, min(lev_req, max_lev))
+        # Size with the symbol's real max leverage and leave room for the opening fee; 96% margin
+        # on a 40x request clamped to 25x used to fail with 20003 Insufficient balance.
+        fee_rate = 0.0008
+        max_pct = 99.5 / (1.0 + lev * fee_rate)
+        max_margin = avail * max_pct / 100.0
         pct = cfg_f("SCANNER_MARGIN_PCT")
         if pct > 0:
-            margin = avail * min(pct, 95.0) / 100.0
+            margin = min(avail * pct / 100.0, max_margin)
         else:
-            margin = min(cfg_f("SCANNER_MARGIN_USDT"), avail * 0.95)
-        rules = await self.engine.symbols.get(symbol)
+            margin = min(cfg_f("SCANNER_MARGIN_USDT"), max_margin)
         min_margin = float(rules.min_trade_volume) * price / lev
         if margin < min_margin:
-            if min_margin <= avail * 0.95:
-                margin = min_margin * 1.01
+            if min_margin <= max_margin:
+                margin = min(min_margin * 1.01, max_margin)
             else:
                 msg = (f"⚠️ {symbol} {g['direction']} signal ({g['confidence']}%) but balance is too small: available "
-                       f"{avail:.4f} USDT, exchange minimum needs {min_margin:.4f} USDT margin at {lev}x.")
+                       f"{avail:.4f} USDT, safe margin {max_margin:.4f} USDT at {lev}x, exchange minimum needs "
+                       f"{min_margin:.4f} USDT margin.")
                 await self.broadcast(msg)
                 return {"ok": False, "skipped": msg}
         mmr = 0.005
@@ -400,10 +409,15 @@ class Scanner:
         lv = levels(g["direction"], price, mid_tf, g["confidence"], cfg_f("SCANNER_MIN_CONF"), lev, mmr=mmr)
         trig = "MARK_PRICE" if cfg("SCANNER_TPSL_TRIGGER").upper().startswith("MARK") else "LAST_PRICE"
         self._last_entry[symbol] = time.time()
-        r = await self.engine.open_position(symbol=symbol, side=g["direction"], order_type="MARKET", margin_usdt=margin,
-                                            leverage=lev, margin_mode=cfg("SCANNER_MARGIN_MODE"),
-                                            take_profit=lv["take_profit"], stop_loss=lv["stop_loss"],
-                                            tp_stop_type=trig, sl_stop_type=trig)
+        try:
+            r = await self.engine.open_position(symbol=symbol, side=g["direction"], order_type="MARKET", margin_usdt=margin,
+                                                leverage=lev, margin_mode=cfg("SCANNER_MARGIN_MODE"),
+                                                take_profit=lv["take_profit"], stop_loss=lv["stop_loss"],
+                                                tp_stop_type=trig, sl_stop_type=trig)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            await self.broadcast(f"⛔ {symbol} {g['direction']} signal ({g['confidence']}%) passed, order failed: {msg}")
+            return {"ok": False, "skipped": f"order failed: {msg}"}
         if not r.get("ok"):
             why = "; ".join(r.get("violations") or r.get("problems") or [str(r.get("error") or r)])
             hint = (" — send /risk 0 to turn the cap off, or /risk <percent> (e.g. /risk 96)"
