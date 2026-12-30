@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from ..agent.tools import Tool, _obj
-from .store import KNOWN, NEEDS_RESTART, mask
+from .store import KNOWN, NEEDS_RESTART, canonical_setting, mask
 
 S = {"type": "string"}
 N = {"type": "number"}
@@ -109,7 +109,8 @@ def register(tools: dict[str, Tool], agent) -> None:
          "tokens, allowed users, GITHUB_TOKEN, WORKSPACE_DIR, any env var. Empty value removes it. Applied immediately; "
          "a few (bot tokens, proxies) need restart_agent.", _obj({"name": S, "value": S}, ["name"]))
     async def _set(ctx, name, value=""):
-        name = name.strip().upper().replace(" ", "_")
+        name = canonical_setting(name)
+        value = str(value).strip().rstrip("%٪") if name == "RISK_MAX_RISK_PER_TRADE_PCT" else value
         agent.store.set(name, value)
         err = agent.reload_settings(name)
         if err:

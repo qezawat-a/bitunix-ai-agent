@@ -9,6 +9,19 @@ from ..storage.backend import connect
 
 SECRET_HINTS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PASS")
 
+# Common shorthand names users/model use in chat -> real setting keys.
+ALIASES = {
+    "MAX_RISK_PER_TRADE_PCT": "RISK_MAX_RISK_PER_TRADE_PCT",
+    "RISK_PER_TRADE_PCT": "RISK_MAX_RISK_PER_TRADE_PCT",
+    "MAX_RISK_PER_TRADE": "RISK_MAX_RISK_PER_TRADE_PCT",
+    "MAX_LEVERAGE": "RISK_MAX_LEVERAGE",
+}
+
+
+def canonical_setting(name: str) -> str:
+    n = (name or "").strip().upper().replace(" ", "_")
+    return ALIASES.get(n, n)
+
 # Every setting the agent understands, with a one-line description (shown by the get_settings tool).
 KNOWN = {
     "BITUNIX_API_KEY": "Bitunix API key", "BITUNIX_SECRET_KEY": "Bitunix secret key", "MARGIN_COIN": "default USDT",
@@ -68,7 +81,7 @@ class SettingsStore:
         return {r["name"]: r["value"] for r in self.conn.execute("SELECT name, value FROM kv_settings")}
 
     def set(self, name: str, value: str | None):
-        name = name.strip().upper()
+        name = canonical_setting(name)
         if value is None or value == "":
             self.conn.execute("DELETE FROM kv_settings WHERE name=?", (name,))
             os.environ.pop(name, None)
@@ -77,7 +90,7 @@ class SettingsStore:
             os.environ[name] = str(value)
 
     def get(self, name: str) -> str | None:
-        rows = self.conn.execute("SELECT value FROM kv_settings WHERE name=?", (name.upper(),))
+        rows = self.conn.execute("SELECT value FROM kv_settings WHERE name=?", (canonical_setting(name),))
         return rows[0]["value"] if rows else None
 
 

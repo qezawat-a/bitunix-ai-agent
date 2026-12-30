@@ -406,7 +406,9 @@ class Scanner:
                                             tp_stop_type=trig, sl_stop_type=trig)
         if not r.get("ok"):
             why = "; ".join(r.get("violations") or r.get("problems") or [str(r.get("error") or r)])
-            await self.broadcast(f"⛔ {symbol} {g['direction']} signal ({g['confidence']}%) passed, order NOT placed: {why}")
+            hint = (" — send /risk 0 to turn the cap off, or /risk <percent> (e.g. /risk 96)"
+                    if r.get("stage") == "risk" and "Loss at SL" in why else "")
+            await self.broadcast(f"⛔ {symbol} {g['direction']} signal ({g['confidence']}%) passed, order NOT placed: {why}{hint}")
             return r
         liq = None
         p = None

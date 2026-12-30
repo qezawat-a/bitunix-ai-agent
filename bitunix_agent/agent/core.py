@@ -51,6 +51,8 @@ HOW YOU TRADE
 - Scanner settings go through configure_scanner, never set_setting. A scanner margin percentage request — e.g.
   "margin 96%", «مارجین رو ۹۶ درصد کن» — is configure_scanner(margin_pct=96) (percent of available balance per entry).
   Never answer it by changing RISK_MAX_RISK_PER_TRADE_PCT (that is a max-loss cap, not margin).
+- A risk percentage request — "risk 96%", «ریسک رو ۹۶ درصد کن», /risk 0 — is RISK_MAX_RISK_PER_TRADE_PCT
+  (0/off disables the cap); never confuse it with scanner margin.
 - When a tool returns status PENDING_CONFIRMATION: show a short clear ticket (symbol, side, size, est. entry, leverage, margin,
   TP/SL, est. liquidation) and ask for yes. When they say yes/ok/confirm/go/بله/آره, call confirm_action with that id.
 - A successful order response means "accepted", not "filled". Say so, and check positions/orders if it matters.
@@ -387,7 +389,10 @@ class Agent:
         t = text.strip()
         m = re.match(r"^/?set\s+([A-Za-z][A-Za-z0-9_]*)\s*(?:=|:|\s)\s*(.*)$", t, re.S)
         if m and (m.group(1).upper() in KNOWN_SETTINGS or "_" in m.group(1)):
-            name, value = m.group(1).upper(), m.group(2).strip().strip("\"'`")
+            from ..extensions.store import canonical_setting
+            name, value = canonical_setting(m.group(1)), m.group(2).strip().strip("\"'`")
+            if name == "RISK_MAX_RISK_PER_TRADE_PCT":
+                value = value.rstrip("%٪").strip()
             self.store.set(name, value)
             err = self.reload_settings(name)
             from ..extensions.store import NEEDS_RESTART, mask
@@ -414,6 +419,18 @@ class Agent:
             self.store.set("SCANNER_MARGIN_PCT", pct)
             return (f"SCANNER_MARGIN_PCT = {pct} (scanner margin per entry = {pct}% of available balance; "
                     f"fixed SCANNER_MARGIN_USDT is ignored while this is > 0).")
+        # Deterministic risk-cap phrases: «ریسک رو ۹۶ درصد کن», "/risk 0", "max risk 35%".
+        # This is RISK_MAX_RISK_PER_TRADE_PCT (max loss at SL vs equity), not scanner margin.
+        rp = (re.search(r"(?:max\s+)?risk(?:\s+per\s+trade)?\s*(?:to|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent\b|٪|درصد)?", nt, re.I)
+              or re.search(r"ریسک[^0-9]{0,40}?(\d+(?:\.\d+)?)\s*(?:درصد|٪|%)?", nt))
+        val = rp.group(1) if rp else ("0" if re.search(r"ریسک[^0-9]{0,40}?صفر", nt) else None)
+        if val is not None:
+            if float(val) <= 0:
+                val = "0"
+            self.store.set("RISK_MAX_RISK_PER_TRADE_PCT", val)
+            self.reload_settings("RISK_MAX_RISK_PER_TRADE_PCT")
+            return (f"RISK_MAX_RISK_PER_TRADE_PCT = {val} "
+                    f"({'off — scanner entries are not blocked by a risk cap' if val == '0' else f'max loss at SL = {val}% of equity'}).")
         low = t.lower()
         if low in ("/settings", "settings", "show settings"):
             from ..extensions.store import KNOWN, mask
@@ -666,9 +683,25 @@ class Agent:
                 lines.append("Change with: /margin 25%  or  /margin 2 (fixed USDT)")
             return "\n".join(lines)
         if token == "risk":
+            if arg:
+                a = arg.split()[0].strip().rstrip("%٪").lower()
+                if a in ("off", "none", "no", "false", "disabled", "صفر"):
+                    a = "0"
+                try:
+                    float(a)
+                except ValueError:
+                    return "Usage: /risk <percent|off>   (e.g. /risk 0 turns the per-trade risk cap off)"
+                changed = await set_setting("RISK_MAX_RISK_PER_TRADE_PCT", a)
+            else:
+                changed = None
             st = self.engine.risk.status()
-            return "\n".join([f"Kill switch: {'ON' if st['kill_switch'] else 'off'}"]
-                             + [f"{k}: {v}" for k, v in st.items() if k != "kill_switch"])
+            lines = [f"Kill switch: {'ON' if st['kill_switch'] else 'off'}"]
+            if changed:
+                lines.append(changed)
+            lines += [f"{k}: {v}" for k, v in st.items() if k != "kill_switch"]
+            if not arg:
+                lines.append("Change max risk per trade: /risk <percent|off>  (0/off = no cap)")
+            return "\n".join(lines)
         if token == "be":
             if arg:
                 return await set_setting("AUTO_GUARD_BE_ROI", arg.split()[0])

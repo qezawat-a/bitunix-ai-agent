@@ -224,3 +224,51 @@ async def test_persian_margin_command_sets_scanner_margin_pct(agent):
     r4 = await agent._local_command("/margin ۴۰٪")
     assert "SCANNER_MARGIN_PCT = 40" in r4, r4
     await agent.stop()
+
+
+@pytest.mark.asyncio
+async def test_risk_command_and_alias_set_real_risk_cap(agent):
+    r = await agent._local_command("/set MAX_RISK_PER_TRADE_PCT=96")
+    assert "Saved RISK_MAX_RISK_PER_TRADE_PCT = 96" in r, r
+    assert agent.settings.max_risk_per_trade_pct == 96
+    r2 = await agent._local_command("/risk 0")
+    assert "RISK_MAX_RISK_PER_TRADE_PCT = 0" in r2, r2
+    assert agent.settings.max_risk_per_trade_pct == 0
+    r3 = await agent._local_command("ریسک رو بذار ۴۰ درصد کن")
+    assert "RISK_MAX_RISK_PER_TRADE_PCT = 40" in r3, r3
+    assert agent.settings.max_risk_per_trade_pct == 40
+    r4 = await agent._local_command("/risk off")
+    assert "Saved RISK_MAX_RISK_PER_TRADE_PCT = 0" in r4, r4
+    assert agent.settings.max_risk_per_trade_pct == 0
+    await agent.stop()
+
+
+def test_scanner_risk_block_alert_has_fix_hint(monkeypatch):
+    import asyncio
+    from bitunix_agent.engine import scanner as sc
+
+    class _Rules:
+        min_trade_volume = 1
+    class _Syms:
+        async def get(self, s):
+            return _Rules()
+    class _Eng:
+        symbols = _Syms()
+        async def positions(self, s=None):
+            return []
+        async def last_price(self, s):
+            return 1.0
+        async def account(self):
+            return {"available": 10}
+        async def open_position(self, **kw):
+            return {"ok": False, "stage": "risk", "violations": ["Loss at SL 0.06 > 35.0% of equity (0.06)."]}
+    msgs = []
+    async def bc(t):
+        msgs.append(t)
+    monkeypatch.setenv("SCANNER_COOLDOWN_SEC", "0")
+    monkeypatch.setenv("SCANNER_MARGIN_USDT", "1")
+    s = sc.Scanner(_Eng(), bc)
+    s.entry_quality = lambda *a, **k: asyncio.sleep(0, result=(True, ""))
+    res = {"gate": {"ok": True, "direction": "LONG", "confidence": 90}, "timeframes": {"1m": {}, "5m": {}, "15m": {}}}
+    asyncio.run(s.enter("TESTUSDT", res))
+    assert any("/risk 0" in m for m in msgs), msgs
